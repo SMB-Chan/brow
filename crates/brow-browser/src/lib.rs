@@ -467,6 +467,19 @@ impl BrowserSession {
         warn!(?tab_id, ?view, ?reason, "renderer terminated");
         self.auto_deny_all(tab_id);
 
+        // Measure isolation before tearing down the crashed view (design crash_flow).
+        let mut isolation = Vec::new();
+        for tab in self.tabs.tabs() {
+            if tab.id == tab_id {
+                continue;
+            }
+            if let Some(other) = tab.view {
+                let ok = engine.view_responsive(other).unwrap_or(false);
+                isolation.push((tab.id.0, ok));
+                info!(other_tab = tab.id.0, ?other, responsive = ok, "isolation probe");
+            }
+        }
+
         let now = now_ms();
         let committed = self
             .tabs
@@ -492,6 +505,16 @@ impl BrowserSession {
             .map(|t| t.crash_timestamps_ms.len() as u32)
             .unwrap_or(0);
 
+        let iso = if isolation.is_empty() {
+            "no peers".into()
+        } else {
+            isolation
+                .iter()
+                .map(|(id, ok)| format!("tab{id}:{}", if *ok { "ok" } else { "down" }))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
         if crashes <= self.crash_auto_reloads {
             let new_view = engine.create_view().map_err(|e| e.to_string())?;
             self.tabs.attach_view(tab_id, new_view);
@@ -499,9 +522,15 @@ impl BrowserSession {
             engine
                 .navigate(new_view, &committed)
                 .map_err(|e| e.to_string())?;
-            self.status = format!("Tab {} recovered after {:?}", tab_id.0, reason);
+            self.status = format!(
+                "Tab {} recovered after {:?} | isolation[{iso}]",
+                tab_id.0, reason
+            );
         } else {
-            self.status = format!("Tab {} crashed (sad tab) — reload manually", tab_id.0);
+            self.status = format!(
+                "Tab {} crashed (sad tab) — reload manually | isolation[{iso}]",
+                tab_id.0
+            );
         }
         self.bump();
         Ok(())

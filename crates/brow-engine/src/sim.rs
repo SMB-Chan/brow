@@ -315,6 +315,11 @@ impl EngineHost for SimEngineHost {
         Ok(())
     }
 
+    fn view_responsive(&self, view: ViewHandle) -> Result<bool, EngineError> {
+        let state = self.views.get(&view).ok_or(EngineError::UnknownView(view))?;
+        Ok(!state.crashed)
+    }
+
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         self.flush_pending();
         let mut events = Vec::new();

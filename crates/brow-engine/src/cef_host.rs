@@ -85,6 +85,10 @@ impl EngineHost for CefHost {
         Err(EngineError::Failure("cef-backend scaffold: not linked".into()))
     }
 
+    fn view_responsive(&self, _view: ViewHandle) -> Result<bool, EngineError> {
+        Err(EngineError::Failure("cef-backend scaffold: not linked".into()))
+    }
+
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         std::mem::take(&mut self.events)
     }

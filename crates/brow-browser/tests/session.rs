@@ -27,6 +27,39 @@ fn crash_recreate_uses_committed_url_and_fresh_handle() {
 }
 
 #[test]
+fn crash_probes_peer_tab_isolation() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://a.example/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://b.example/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    // Crash the active (second) tab; first peer should still report responsive.
+    session
+        .handle_shell(&mut engine, ShellCommand::CrashActive)
+        .unwrap();
+    let status = session.snapshot().status;
+    assert!(
+        status.contains("isolation[") && status.contains(":ok"),
+        "expected isolation probe in status, got: {status}"
+    );
+}
+
+#[test]
 fn permission_queue_fifo_and_resolve() {
     let mut engine = SimEngineHost::new();
     let mut session = BrowserSession::new();

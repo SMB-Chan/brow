@@ -29,6 +29,8 @@ pub trait EngineHost {
     ) -> Result<(), EngineError>;
     /// Resume a download the Browser UI allowed (after an earlier deny-in-handler).
     fn begin_download(&mut self, view: ViewHandle, url: &str) -> Result<(), EngineError>;
+    /// Whether the view's renderer still appears responsive (isolation probe after crash).
+    fn view_responsive(&self, view: ViewHandle) -> Result<bool, EngineError>;
     fn execute(&mut self, cmd: EngineCommand) -> Result<Option<ViewHandle>, EngineError> {
         match cmd {
             EngineCommand::CreateView => self.create_view().map(Some),

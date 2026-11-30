@@ -527,6 +527,15 @@ impl WebKitGtkHost {
                 move |url: String, path: &mut PathBuf| {
                     if let Ok(mut set) = allowed.lock() {
                         if set.remove(&url) {
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_os_string())
+                                .unwrap_or_else(|| "download".into());
+                            if let Ok(home) = std::env::var("HOME") {
+                                let dir = PathBuf::from(home).join("Downloads");
+                                let _ = std::fs::create_dir_all(&dir);
+                                *path = dir.join(name);
+                            }
                             return true;
                         }
                     }
@@ -814,6 +823,17 @@ impl EngineHost for WebKitGtkHost {
         let _ = state.webview.webview().download_uri(url);
         info!(?view, %url, "begin_download via download_uri");
         Ok(())
+    }
+
+    fn view_responsive(&self, view: ViewHandle) -> Result<bool, EngineError> {
+        let state = self
+            .views
+            .get(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Ok(false);
+        }
+        Ok(state.webview.webview().is_web_process_responsive())
     }
 
     fn drain_events(&mut self) -> Vec<EngineEvent> {
