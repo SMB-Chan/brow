@@ -270,7 +270,7 @@ impl BrowserSession {
                 if let Some(tab_id) = self.tabs.tab_for_view(view) {
                     self.auto_deny_all(tab_id); // I3 cross-document
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        if tab.nav_id.is_none() || tab.nav_id == Some(nav) || nav.0 == 0 {
+                        if tab.nav_id.is_none() || tab.nav_id == Some(nav) {
                             tab.nav_id = Some(nav);
                             tab.nav_phase = NavPhase::Committed;
                             tab.committed_url = url;
@@ -284,7 +284,7 @@ impl BrowserSession {
             EngineEvent::NavFinished { view, nav } => {
                 if let Some(tab_id) = self.tabs.tab_for_view(view) {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        if tab.nav_id == Some(nav) || nav.0 == 0 || tab.nav_id.is_none() {
+                        if tab.nav_id.is_none() || tab.nav_id == Some(nav) {
                             tab.nav_phase = NavPhase::Finished;
                         }
                     }

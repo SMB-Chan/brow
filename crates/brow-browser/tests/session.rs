@@ -129,3 +129,50 @@ fn stale_view_events_dropped() {
         .unwrap();
     assert!(session.snapshot().tabs.iter().all(|t| t.title != "stale"));
 }
+
+#[test]
+fn stale_nav_finished_ignored() {
+    use brow_ipc::{EngineEvent, NavigationId, NavPhase};
+
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+
+    let view = session.snapshot().tabs[0].view.unwrap();
+    let current = session.snapshot().tabs[0].nav_id.expect("nav id after load");
+    assert_eq!(session.snapshot().tabs[0].nav_phase, NavPhase::Finished);
+
+    session
+        .handle_event(
+            &mut engine,
+            EngineEvent::NavFinished {
+                view,
+                nav: NavigationId(current.0.wrapping_add(99)),
+            },
+        )
+        .unwrap();
+    assert_eq!(session.snapshot().tabs[0].nav_phase, NavPhase::Finished);
+    // A mismatched Committed must not overwrite the URL.
+    session
+        .handle_event(
+            &mut engine,
+            EngineEvent::NavCommitted {
+                view,
+                nav: NavigationId(current.0.wrapping_add(99)),
+                url: "https://evil.example/".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.snapshot().tabs[0].committed_url,
+        "https://example.com/"
+    );
+}

@@ -14,7 +14,7 @@ use brow_net::policy::{check, Decision, Initiator as PolicyInitiator, NavPolicy}
 use tao::window::Window;
 use tracing::{info, warn};
 use url::Url;
-use webkit2gtk::{PermissionRequestExt, WebViewExt};
+use webkit2gtk::{LoadEvent, PermissionRequestExt, WebViewExt};
 use wry::dpi::Size as WrySize;
 use wry::{
     NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix,
@@ -25,11 +25,18 @@ use crate::host::{EngineError, EngineHost};
 /// Optional wake callback (e.g. EventLoopProxy) — F12 wake-on-event.
 pub type EventWake = Arc<dyn Fn() + Send + Sync>;
 
+/// Shared with WebKit load-changed/failed handlers (main-thread signals).
+struct ViewNav {
+    active: Option<NavigationId>,
+    /// Browser `navigate` already emitted `NavStarted` for `active`.
+    started_emitted: bool,
+    pending_browser_url: Option<String>,
+}
+
 struct ViewState {
     webview: WebView,
     crashed: bool,
-    active_nav: Option<NavigationId>,
-    pending_browser_url: Option<String>,
+    nav: Arc<Mutex<ViewNav>>,
     last_committed_url: String,
 }
 
@@ -38,7 +45,7 @@ pub struct WryEngineHost {
     fixed: gtk::Fixed,
     views: HashMap<ViewHandle, ViewState>,
     next_view: Arc<AtomicU64>,
-    next_nav: u64,
+    next_nav: Arc<AtomicU64>,
     next_perm: Arc<AtomicU64>,
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
@@ -57,7 +64,7 @@ impl WryEngineHost {
             fixed,
             views: HashMap::new(),
             next_view: Arc::new(AtomicU64::new(1)),
-            next_nav: 1,
+            next_nav: Arc::new(AtomicU64::new(1)),
             next_perm: Arc::new(AtomicU64::new(1)),
             event_tx,
             event_rx,
@@ -144,10 +151,8 @@ impl WryEngineHost {
         Ok(())
     }
 
-    fn alloc_nav(&mut self) -> NavigationId {
-        let id = NavigationId(self.next_nav);
-        self.next_nav += 1;
-        id
+    fn alloc_nav(&self) -> NavigationId {
+        NavigationId(self.next_nav.fetch_add(1, Ordering::SeqCst))
     }
 
     fn emit_history(&self, view: ViewHandle) {
@@ -165,6 +170,7 @@ impl WryEngineHost {
         &self,
         webview: &WebView,
         handle: ViewHandle,
+        nav: Arc<Mutex<ViewNav>>,
         push: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) {
         let wk = webview.webview();
@@ -184,27 +190,133 @@ impl WryEngineHost {
                 });
             });
         }
-        let push = Arc::clone(&push);
-        let pending = self.pending_perms.clone();
-        let next_perm = self.next_perm.clone();
-        wk.connect_permission_request(move |_wv, request| {
-            let kind = map_permission_kind(request);
-            let origin = _wv
-                .uri()
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| "about:blank".into());
-            let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
-            if let Ok(mut map) = pending.lock() {
-                map.insert(req, (handle, request.clone()));
-            }
-            push(EngineEvent::PermissionRequested {
-                view: handle,
-                req,
-                kind,
-                origin,
+        {
+            let push = Arc::clone(&push);
+            let pending = self.pending_perms.clone();
+            let next_perm = self.next_perm.clone();
+            wk.connect_permission_request(move |_wv, request| {
+                let kind = map_permission_kind(request);
+                let origin = _wv
+                    .uri()
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| "about:blank".into());
+                let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
+                if let Ok(mut map) = pending.lock() {
+                    map.insert(req, (handle, request.clone()));
+                }
+                push(EngineEvent::PermissionRequested {
+                    view: handle,
+                    req,
+                    kind,
+                    origin,
+                });
+                true
             });
-            true
-        });
+        }
+
+        // Direct load-changed/failed (F5): real NavigationId + correct Started→Committed→Finished.
+        let next_nav = self.next_nav.clone();
+        {
+            let push = Arc::clone(&push);
+            let nav = Arc::clone(&nav);
+            let next_nav = next_nav.clone();
+            wk.connect_load_changed(move |wv, event| {
+                let uri = wv
+                    .uri()
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| "about:blank".into());
+                match event {
+                    LoadEvent::Started => {
+                        let mut slot = nav.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.active.is_none() {
+                            let id = NavigationId(next_nav.fetch_add(1, Ordering::SeqCst));
+                            slot.active = Some(id);
+                            slot.started_emitted = true;
+                            drop(slot);
+                            push(EngineEvent::NavStarted {
+                                view: handle,
+                                nav: id,
+                                url: uri,
+                                initiator: Initiator::Renderer,
+                            });
+                        } else if !slot.started_emitted {
+                            let id = slot.active.expect("active set");
+                            slot.started_emitted = true;
+                            drop(slot);
+                            push(EngineEvent::NavStarted {
+                                view: handle,
+                                nav: id,
+                                url: uri,
+                                initiator: Initiator::Renderer,
+                            });
+                        }
+                        // Browser navigate already emitted NavStarted — skip duplicate.
+                    }
+                    LoadEvent::Committed => {
+                        let mut slot = nav.lock().unwrap_or_else(|e| e.into_inner());
+                        let id = match slot.active {
+                            Some(id) => id,
+                            None => {
+                                let id = NavigationId(next_nav.fetch_add(1, Ordering::SeqCst));
+                                slot.active = Some(id);
+                                slot.started_emitted = true;
+                                id
+                            }
+                        };
+                        drop(slot);
+                        push(EngineEvent::NavCommitted {
+                            view: handle,
+                            nav: id,
+                            url: uri,
+                        });
+                    }
+                    LoadEvent::Finished => {
+                        let mut slot = nav.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(id) = slot.active.take() else {
+                            return;
+                        };
+                        slot.started_emitted = false;
+                        slot.pending_browser_url = None;
+                        drop(slot);
+                        push(EngineEvent::NavFinished {
+                            view: handle,
+                            nav: id,
+                        });
+                    }
+                    LoadEvent::Redirected | _ => {}
+                }
+            });
+        }
+        {
+            let push = Arc::clone(&push);
+            let nav = Arc::clone(&nav);
+            let next_nav = next_nav.clone();
+            wk.connect_load_failed(move |wv, _load_event, failing_uri, error| {
+                let mut slot = nav.lock().unwrap_or_else(|e| e.into_inner());
+                let id = match slot.active.take() {
+                    Some(id) => id,
+                    None => NavigationId(next_nav.fetch_add(1, Ordering::SeqCst)),
+                };
+                slot.started_emitted = false;
+                slot.pending_browser_url = None;
+                drop(slot);
+                let url = if failing_uri.is_empty() {
+                    wv.uri()
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| "about:blank".into())
+                } else {
+                    failing_uri.to_string()
+                };
+                push(EngineEvent::NavFailed {
+                    view: handle,
+                    nav: id,
+                    url,
+                    error: error.to_string(),
+                });
+                // false = let WebKit show its error page if any.
+                false
+            });
+        }
     }
 
     fn build_content_builder(
@@ -262,24 +374,7 @@ impl WryEngineHost {
                     push(EngineEvent::TitleChanged { view: handle, title });
                 }
             })
-            .with_on_page_load_handler({
-                let push = Arc::clone(&push);
-                move |event, url: String| match event {
-                    wry::PageLoadEvent::Started => {
-                        push(EngineEvent::NavCommitted {
-                            view: handle,
-                            nav: NavigationId(0),
-                            url,
-                        });
-                    }
-                    wry::PageLoadEvent::Finished => {
-                        push(EngineEvent::NavFinished {
-                            view: handle,
-                            nav: NavigationId(0),
-                        });
-                    }
-                }
-            })
+            // load-changed/failed wired in `wire_webkit_signals` (real NavigationId).
             .with_download_started_handler({
                 let push = Arc::clone(&push);
                 move |url: String, path: &mut PathBuf| {
@@ -325,19 +420,23 @@ impl EngineHost for WryEngineHost {
             }
         });
 
+        let nav = Arc::new(Mutex::new(ViewNav {
+            active: None,
+            started_emitted: false,
+            pending_browser_url: None,
+        }));
         let builder = self.build_content_builder(handle, Arc::clone(&push));
         let webview = builder
             .build_gtk(&self.fixed)
             .map_err(|e| EngineError::Failure(e.to_string()))?;
-        self.wire_webkit_signals(&webview, handle, push);
+        self.wire_webkit_signals(&webview, handle, Arc::clone(&nav), push);
 
         self.views.insert(
             handle,
             ViewState {
                 webview,
                 crashed: false,
-                active_nav: None,
-                pending_browser_url: None,
+                nav,
                 last_committed_url: "about:blank".into(),
             },
         );
@@ -369,8 +468,12 @@ impl EngineHost for WryEngineHost {
                 "view crashed; destroy and recreate".into(),
             ));
         }
-        state.active_nav = Some(nav);
-        state.pending_browser_url = Some(url.to_string());
+        {
+            let mut slot = state.nav.lock().unwrap_or_else(|e| e.into_inner());
+            slot.active = Some(nav);
+            slot.started_emitted = true;
+            slot.pending_browser_url = Some(url.to_string());
+        }
         state
             .webview
             .load_url(url)
@@ -415,18 +518,31 @@ impl EngineHost for WryEngineHost {
     }
 
     fn reload(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        let nav = self.alloc_nav();
         let state = self
             .views
-            .get(&view)
+            .get_mut(&view)
             .ok_or(EngineError::UnknownView(view))?;
         if state.crashed {
             return Err(EngineError::Failure("view crashed".into()));
         }
         let url = state.last_committed_url.clone();
+        {
+            let mut slot = state.nav.lock().unwrap_or_else(|e| e.into_inner());
+            slot.active = Some(nav);
+            slot.started_emitted = true;
+            slot.pending_browser_url = Some(url.clone());
+        }
         state
             .webview
             .load_url(&url)
             .map_err(|e| EngineError::Failure(e.to_string()))?;
+        self.emit(EngineEvent::NavStarted {
+            view,
+            nav,
+            url,
+            initiator: Initiator::Browser,
+        });
         Ok(())
     }
 
@@ -482,7 +598,9 @@ impl EngineHost for WryEngineHost {
             if let EngineEvent::NavCommitted { view, url, .. } = ev {
                 if let Some(state) = self.views.get_mut(view) {
                     state.last_committed_url = url.clone();
-                    state.pending_browser_url = None;
+                    if let Ok(mut slot) = state.nav.lock() {
+                        slot.pending_browser_url = None;
+                    }
                 }
                 history_views.push(*view);
             }
