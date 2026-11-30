@@ -27,10 +27,13 @@ If you cannot install system `-dev` packages, extract them into `~/.local/brow-s
 source scripts/dev-env.sh
 ```
 
-## Run
+## Run (dev)
 
 ```bash
+source scripts/dev-env.sh   # if using ~/.local/brow-sysroot
 cargo run -p brow-app
+# optional URL:
+cargo run -p brow-app -- https://example.com
 ```
 
 Linux uses wry `build_gtk` into a `gtk::Fixed` (X11 + Wayland). To force the legacy XWayland path, set `BROW_FORCE_X11=1`.
@@ -40,6 +43,28 @@ Shell chrome controls:
 - Tabs / URL bar / back-forward / reload
 - **Crash** — simulate renderer crash and auto-recreate the tab view
 - **Perm** — exercise permission prompt mediation in the Browser process
+- Download / permission prompts (Allow / Deny)
+
+## Install as a desktop browser (Linux)
+
+Registers a user-local launcher, icon, and `.desktop` entry (http/https handlers):
+
+```bash
+chmod +x scripts/install-desktop.sh scripts/uninstall-desktop.sh
+./scripts/install-desktop.sh
+```
+
+Then:
+
+- App menu: **brow**
+- CLI: `brow` or `brow https://example.com`
+- Files land under `~/.local/{bin,libexec/brow,share/applications,share/icons}`
+
+Uninstall:
+
+```bash
+./scripts/uninstall-desktop.sh
+```
 
 ## Sim process-model demo
 

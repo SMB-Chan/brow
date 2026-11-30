@@ -1,0 +1,19 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=brow
+GenericName=Web Browser
+Comment=Chrome-class browser shell (WebKitGTK)
+Exec=brow %u
+Icon=brow
+Terminal=false
+StartupNotify=true
+StartupWMClass=brow
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=browser;web;internet;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=brow

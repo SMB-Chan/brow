@@ -40,6 +40,12 @@ fn main() {
         )
         .init();
 
+    // Desktop entry passes `%u` here (http/https or empty).
+    let startup_url = std::env::args()
+        .nth(1)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -111,7 +117,19 @@ fn main() {
         .build_gtk(engine.fixed())
         .expect("shell webview");
 
-    browser.ensure_initial_tab(&mut engine);
+    if let Some(url) = startup_url {
+        if let Err(err) = browser.handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some(url.clone()),
+            },
+        ) {
+            error!(%err, "failed to open startup url");
+            browser.ensure_initial_tab(&mut engine);
+        }
+    } else {
+        browser.ensure_initial_tab(&mut engine);
+    }
     let _ = browser.pump_engine(&mut engine);
     push_shell_state(&shell, &browser, &mut last_ui_version);
 
