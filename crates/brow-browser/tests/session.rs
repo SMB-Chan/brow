@@ -96,6 +96,43 @@ fn popup_opens_tab_with_opener() {
 }
 
 #[test]
+fn popup_with_created_view_attaches_without_extra_navigate() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    let opener_view = session.snapshot().tabs[0].view.unwrap();
+    let opener_tab = session.snapshot().active_tab.unwrap();
+
+    // Host already created a related view (as wry Create would).
+    let created = engine.create_view().unwrap();
+    session
+        .handle_event(
+            &mut engine,
+            brow_ipc::EngineEvent::NewWindowRequested {
+                view: opener_view,
+                url: "https://popup.example/oauth".into(),
+                created_view: Some(created),
+            },
+        )
+        .unwrap();
+    let snap = session.snapshot();
+    assert_eq!(snap.tabs.len(), 2);
+    let popup = snap.tabs.iter().find(|t| t.id != opener_tab).unwrap();
+    assert_eq!(popup.opener, Some(opener_tab));
+    assert_eq!(popup.view, Some(created));
+    assert_eq!(popup.committed_url, "https://popup.example/oauth");
+    assert!(popup.pending_url.is_none());
+}
+
+#[test]
 fn stale_view_events_dropped() {
     let mut engine = SimEngineHost::new();
     let mut session = BrowserSession::new();

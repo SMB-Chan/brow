@@ -29,6 +29,43 @@ use crate::host::{EngineError, EngineHost};
 /// Optional wake callback (e.g. EventLoopProxy) — F12 wake-on-event.
 pub type EventWake = Arc<dyn Fn() + Send + Sync>;
 
+/// GTK / WebKit objects are main-thread only; wry's new-window handler requires Send+Sync
+/// (same pattern as wry's own `unsafe impl Send for NewWindowOpener`).
+struct SendFixed(gtk::Fixed);
+unsafe impl Send for SendFixed {}
+unsafe impl Sync for SendFixed {}
+
+impl SendFixed {
+    /// Avoid projecting `.0` inside wry's Send+Sync closure (precise capture
+    /// would otherwise capture bare `gtk::Fixed` and drop the unsafe impl).
+    fn container(&self) -> &gtk::Fixed {
+        &self.0
+    }
+}
+
+struct SendPerm(webkit2gtk::PermissionRequest);
+unsafe impl Send for SendPerm {}
+unsafe impl Sync for SendPerm {}
+
+impl SendPerm {
+    fn allow(&self) {
+        self.0.allow();
+    }
+    fn deny(&self) {
+        self.0.deny();
+    }
+}
+
+struct SendWryWebView(WebView);
+unsafe impl Send for SendWryWebView {}
+unsafe impl Sync for SendWryWebView {}
+
+impl SendWryWebView {
+    fn into_inner(self) -> WebView {
+        self.0
+    }
+}
+
 /// Shared with WebKit load-changed/failed handlers (main-thread signals).
 struct ViewNav {
     active: Option<NavigationId>,
@@ -44,6 +81,12 @@ struct ViewState {
     last_committed_url: String,
 }
 
+struct PendingPopup {
+    handle: ViewHandle,
+    webview: SendWryWebView,
+    nav: Arc<Mutex<ViewNav>>,
+}
+
 pub struct WebKitGtkHost {
     window: Window,
     fixed: gtk::Fixed,
@@ -55,8 +98,8 @@ pub struct WebKitGtkHost {
     event_rx: Receiver<EngineEvent>,
     content_bounds: Arc<RwLock<(f64, f64, f64, f64)>>,
     policy: Arc<RwLock<NavPolicy>>,
-    pending_perms:
-        Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, webkit2gtk::PermissionRequest)>>>,
+    pending_perms: Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, SendPerm)>>>,
+    pending_popups: Arc<Mutex<Vec<PendingPopup>>>,
     wake: Option<EventWake>,
 }
 
@@ -75,6 +118,7 @@ impl WebKitGtkHost {
             content_bounds: Arc::new(RwLock::new(content_bounds)),
             policy: Arc::new(RwLock::new(NavPolicy::default())),
             pending_perms: Arc::new(Mutex::new(HashMap::new())),
+            pending_popups: Arc::new(Mutex::new(Vec::new())),
             wake: None,
         }
     }
@@ -135,6 +179,39 @@ impl WebKitGtkHost {
         }
     }
 
+    fn make_push(&self) -> Arc<dyn Fn(EngineEvent) + Send + Sync> {
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        Arc::new(move |event: EngineEvent| {
+            let _ = tx.send(event);
+            if let Some(w) = &wake {
+                w();
+            }
+        })
+    }
+
+    fn absorb_pending_popups(&mut self) {
+        let pending: Vec<_> = self
+            .pending_popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for popup in pending {
+            // Signals were already wired inside the new-window handler.
+            self.views.insert(
+                popup.handle,
+                ViewState {
+                    webview: popup.webview.into_inner(),
+                    crashed: false,
+                    nav: popup.nav,
+                    last_committed_url: "about:blank".into(),
+                },
+            );
+            info!(view = ?popup.handle, "absorbed related_view popup");
+        }
+    }
+
     fn apply_bounds(&self, view: ViewHandle) -> Result<(), EngineError> {
         let state = self
             .views
@@ -177,6 +254,28 @@ impl WebKitGtkHost {
         nav: Arc<Mutex<ViewNav>>,
         push: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) {
+        Self::wire_webkit_signals_owned(
+            webview,
+            handle,
+            nav,
+            push,
+            self.pending_perms.clone(),
+            self.next_perm.clone(),
+            self.next_nav.clone(),
+            self.policy.clone(),
+        );
+    }
+
+    fn wire_webkit_signals_owned(
+        webview: &WebView,
+        handle: ViewHandle,
+        nav: Arc<Mutex<ViewNav>>,
+        push: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+        pending_perms: Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, SendPerm)>>>,
+        next_perm: Arc<AtomicU64>,
+        next_nav: Arc<AtomicU64>,
+        policy: Arc<RwLock<NavPolicy>>,
+    ) {
         let wk = webview.webview();
         {
             let push = Arc::clone(&push);
@@ -196,8 +295,8 @@ impl WebKitGtkHost {
         }
         {
             let push = Arc::clone(&push);
-            let pending = self.pending_perms.clone();
-            let next_perm = self.next_perm.clone();
+            let pending = pending_perms;
+            let next_perm = next_perm;
             wk.connect_permission_request(move |_wv, request| {
                 let kind = map_permission_kind(request);
                 let origin = _wv
@@ -206,7 +305,7 @@ impl WebKitGtkHost {
                     .unwrap_or_else(|| "about:blank".into());
                 let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
                 if let Ok(mut map) = pending.lock() {
-                    map.insert(req, (handle, request.clone()));
+                    map.insert(req, (handle, SendPerm(request.clone())));
                 }
                 push(EngineEvent::PermissionRequested {
                     view: handle,
@@ -221,7 +320,7 @@ impl WebKitGtkHost {
         // Main-frame decide-policy (P6 / I2): enforce NavPolicy for Navigation/NewWindow.
         {
             let push = Arc::clone(&push);
-            let policy = self.policy.clone();
+            let policy = policy;
             let nav = Arc::clone(&nav);
             wk.connect_decide_policy(move |_wv, decision, decision_type| {
                 match decision_type {
@@ -287,7 +386,6 @@ impl WebKitGtkHost {
         }
 
         // Direct load-changed/failed (F5): real NavigationId + correct Started→Committed→Finished.
-        let next_nav = self.next_nav.clone();
         {
             let push = Arc::clone(&push);
             let nav = Arc::clone(&nav);
@@ -434,17 +532,72 @@ impl WebKitGtkHost {
                 }
             });
 
-        // related_view Create needs capturing gtk::Fixed in a Send+Sync wry handler,
-        // which the gtk-rs types forbid without broader unsafe. Fall back to Deny +
-        // Session-owned tab (created_view=None); opener relation is recorded in Session.
+        let fixed = SendFixed(self.fixed.clone());
+        let next_view = self.next_view.clone();
+        let bounds_arc = self.content_bounds.clone();
+        let pending_popups = self.pending_popups.clone();
+        let pending_perms = self.pending_perms.clone();
+        let next_perm = self.next_perm.clone();
+        let next_nav = self.next_nav.clone();
+        let policy = self.policy.clone();
+        let push_nw = Arc::clone(&push);
+
         builder
-            .with_new_window_req_handler(move |url: String, _features| {
-                push(EngineEvent::NewWindowRequested {
+            .with_new_window_req_handler(move |url: String, features| {
+                let child = ViewHandle(next_view.fetch_add(1, Ordering::SeqCst));
+                let (x, y, w, h) = *bounds_arc.read().unwrap_or_else(|e| e.into_inner());
+                let nav = Arc::new(Mutex::new(ViewNav {
+                    active: None,
+                    started_emitted: false,
+                    pending_browser_url: None,
+                }));
+
+                let child_builder = WebViewBuilder::new()
+                    .with_related_view(features.opener.webview.clone())
+                    .with_bounds(Rect {
+                        position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(
+                            x, y,
+                        )),
+                        size: WrySize::Logical(wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0))),
+                    })
+                    .with_visible(false);
+
+                let Ok(webview) = child_builder.build_gtk(fixed.container()) else {
+                    push_nw(EngineEvent::NewWindowRequested {
+                        view: handle,
+                        url,
+                        created_view: None,
+                    });
+                    return NewWindowResponse::Deny;
+                };
+
+                Self::wire_webkit_signals_owned(
+                    &webview,
+                    child,
+                    Arc::clone(&nav),
+                    Arc::clone(&push_nw),
+                    pending_perms.clone(),
+                    next_perm.clone(),
+                    next_nav.clone(),
+                    policy.clone(),
+                );
+
+                let wk_for_create = webview.webview();
+                if let Ok(mut q) = pending_popups.lock() {
+                    q.push(PendingPopup {
+                        handle: child,
+                        webview: SendWryWebView(webview),
+                        nav,
+                    });
+                }
+                push_nw(EngineEvent::NewWindowRequested {
                     view: handle,
                     url,
-                    created_view: None,
+                    created_view: Some(child),
                 });
-                NewWindowResponse::Deny
+                NewWindowResponse::Create {
+                    webview: wk_for_create,
+                }
             })
             .with_url("about:blank")
     }
@@ -452,15 +605,9 @@ impl WebKitGtkHost {
 
 impl EngineHost for WebKitGtkHost {
     fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
+        self.absorb_pending_popups();
         let handle = self.alloc_view_id();
-        let tx = self.event_tx.clone();
-        let wake = self.wake.clone();
-        let push: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |event: EngineEvent| {
-            let _ = tx.send(event);
-            if let Some(w) = &wake {
-                w();
-            }
-        });
+        let push = self.make_push();
 
         let nav = Arc::new(Mutex::new(ViewNav {
             active: None,
@@ -490,6 +637,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn destroy_view(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let _state = self
             .views
             .remove(&view)
@@ -500,6 +648,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn navigate(&mut self, view: ViewHandle, url: &str) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let nav = self.alloc_nav();
         let state = self
             .views
@@ -530,6 +679,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn go_back(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let state = self
             .views
             .get(&view)
@@ -545,6 +695,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn go_forward(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let state = self
             .views
             .get(&view)
@@ -560,6 +711,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn reload(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let nav = self.alloc_nav();
         let state = self
             .views
@@ -589,6 +741,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn stop(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let state = self
             .views
             .get(&view)
@@ -598,6 +751,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn set_visible(&mut self, view: ViewHandle, visible: bool) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let state = self
             .views
             .get_mut(&view)
@@ -616,6 +770,7 @@ impl EngineHost for WebKitGtkHost {
         req: PermissionRequestId,
         decision: PermissionDecision,
     ) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
         let mut map = self.pending_perms.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_view, permission)) = map.remove(&req) else {
             return Err(EngineError::Failure(format!(
@@ -631,6 +786,7 @@ impl EngineHost for WebKitGtkHost {
     }
 
     fn drain_events(&mut self) -> Vec<EngineEvent> {
+        self.absorb_pending_popups();
         let mut events = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             events.push(ev);
