@@ -44,7 +44,7 @@ struct ViewState {
     last_committed_url: String,
 }
 
-pub struct WryEngineHost {
+pub struct WebKitGtkHost {
     window: Window,
     fixed: gtk::Fixed,
     views: HashMap<ViewHandle, ViewState>,
@@ -60,7 +60,7 @@ pub struct WryEngineHost {
     wake: Option<EventWake>,
 }
 
-impl WryEngineHost {
+impl WebKitGtkHost {
     pub fn new(window: Window, fixed: gtk::Fixed, content_bounds: (f64, f64, f64, f64)) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
         Self {
@@ -450,7 +450,7 @@ impl WryEngineHost {
     }
 }
 
-impl EngineHost for WryEngineHost {
+impl EngineHost for WebKitGtkHost {
     fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
         let handle = self.alloc_view_id();
         let tx = self.event_tx.clone();
@@ -656,6 +656,14 @@ impl EngineHost for WryEngineHost {
         events
     }
 
+    #[cfg(feature = "debug-hooks")]
+    fn debug_hooks(&mut self) -> &mut dyn crate::EngineDebugHooks {
+        self
+    }
+}
+
+#[cfg(feature = "debug-hooks")]
+impl crate::EngineDebugHooks for WebKitGtkHost {
     fn kill_renderer(&mut self, view: ViewHandle) -> Result<(), EngineError> {
         let state = self
             .views

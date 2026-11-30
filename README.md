@@ -8,12 +8,12 @@ Chrome-class **browser shell** experiment in Rust. The HTML/CSS/JS engine is **n
 |-------|------|
 | `brow-app` | Window + shell chrome UI (HTML) + event loop |
 | `brow-browser` | Browser-process logic (tabs, permissions, commands) |
-| `brow-engine` | `EngineHost` trait, wry/WebKitGTK host, CEF-shaped host |
+| `brow-engine` | `EngineHost` trait, WebKitGTK host, `SimEngineHost` test double |
 | `brow-ipc` | Typed command/event protocol |
 | `brow-net` | Navigation policy only (HTTP stays in the engine) |
 
-Default engine backend: **wry** (WebKitGTK on Linux).  
-Phase-4 swap target: `brow_engine::CefEngineHost` (Chromium process-role model with the same `EngineHost` API).
+Default engine backend: **WebKitGTK via wry** (`WebKitGtkHost`).  
+Future swap target: real CEF behind `cef-backend` (same `EngineHost` API). Demo/test hooks need `debug-hooks`.
 
 ## Requirements (Linux)
 
@@ -41,16 +41,17 @@ Shell chrome controls:
 - **Crash** — simulate renderer crash and auto-recreate the tab view
 - **Perm** — exercise permission prompt mediation in the Browser process
 
-## CEF-shaped process model demo
+## Sim process-model demo
 
 ```bash
-cargo run -p brow-engine --example sim_demo
+cargo run -p brow-engine --example sim_demo --features debug-hooks
 ```
 
 Tests (no GUI):
 
 ```bash
-cargo test -p brow-net -p brow-engine -p brow-browser
+cargo test -p brow-net -p brow-browser
+cargo test -p brow-engine --features debug-hooks
 ```
 
 ## License

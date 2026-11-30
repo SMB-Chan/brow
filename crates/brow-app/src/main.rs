@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use brow_browser::BrowserSession;
-use brow_engine::{EngineHost, WryEngineHost};
+use brow_engine::{EngineHost, WebKitGtkHost};
 use brow_ipc::{PermissionDecision, PermissionKind, PermissionRequestId, ShellCommand, TabId};
 use gtk::prelude::*;
 use shell_ui::{ShellMessage, CHROME_HEIGHT, SHELL_HTML};
@@ -65,7 +65,7 @@ fn main() {
         (logical.height - CHROME_HEIGHT).max(1.0),
     );
 
-    let mut engine = WryEngineHost::new(window, fixed, content_bounds);
+    let mut engine = WebKitGtkHost::new(window, fixed, content_bounds);
     let wake_proxy = proxy.clone();
     engine.set_wake(Arc::new(move || {
         let _ = wake_proxy.send_event(UserEvent::EngineWake);

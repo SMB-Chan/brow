@@ -8,6 +8,7 @@ description = "Embedded engine adapter (WebView / CEF-shaped hosts)"
 [features]
 default = []
 wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle", "dep:webkit2gtk", "dep:gtk", "dep:glib", "dep:brow-net", "dep:url"]
+# Reserved for a future real CEF host (not the Sim test double).
 cef-backend = []
 debug-hooks = []
 
@@ -26,6 +27,14 @@ gtk = { workspace = true, optional = true }
 glib = { version = "0.18", optional = true }
 
 [dev-dependencies]
-brow-browser = { workspace = true }
+brow-browser = { workspace = true, features = ["debug-hooks"] }
 brow-net = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "contract"
+required-features = ["debug-hooks"]
+
+[[example]]
+name = "sim_demo"
+required-features = ["debug-hooks"]

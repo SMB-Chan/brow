@@ -319,6 +319,14 @@ impl EngineHost for SimEngineHost {
         events
     }
 
+    #[cfg(feature = "debug-hooks")]
+    fn debug_hooks(&mut self) -> &mut dyn crate::EngineDebugHooks {
+        self
+    }
+}
+
+#[cfg(feature = "debug-hooks")]
+impl crate::EngineDebugHooks for SimEngineHost {
     fn kill_renderer(&mut self, view: ViewHandle) -> Result<(), EngineError> {
         let state = self
             .views
@@ -351,8 +359,3 @@ impl EngineHost for SimEngineHost {
         Ok(())
     }
 }
-
-/// Backward-compatible aliases during rename.
-pub type CefEngineHost = SimEngineHost;
-pub type CefProcessRole = SimProcessRole;
-pub type CefProcessInfo = SimProcessInfo;

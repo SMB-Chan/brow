@@ -1,7 +1,6 @@
-use brow_ipc::{
-    EngineCommand, EngineEvent, PermissionDecision, PermissionKind, PermissionRequestId,
-    ViewHandle,
-};
+use brow_ipc::{EngineCommand, EngineEvent, PermissionDecision, PermissionRequestId, ViewHandle};
+#[cfg(feature = "debug-hooks")]
+use brow_ipc::PermissionKind;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -63,17 +62,20 @@ pub trait EngineHost {
                 self.resolve_permission(req, decision)?;
                 Ok(None)
             }
-            EngineCommand::KillRenderer { view } => {
-                self.kill_renderer(view)?;
-                Ok(None)
-            }
         }
     }
     /// Drain engine-originated events. Prefer EventSink wake-on-event (P8).
     fn drain_events(&mut self) -> Vec<EngineEvent>;
-    /// Debug/test: terminate renderer for a view (I6 recreate path).
+
+    /// Access demo/test hooks when `debug-hooks` is enabled (F17).
+    #[cfg(feature = "debug-hooks")]
+    fn debug_hooks(&mut self) -> &mut dyn EngineDebugHooks;
+}
+
+/// Test / demo hooks. Not part of the production command surface (F17).
+#[cfg(feature = "debug-hooks")]
+pub trait EngineDebugHooks {
     fn kill_renderer(&mut self, view: ViewHandle) -> Result<(), EngineError>;
-    /// Debug/test: inject a permission prompt as if the page asked.
     fn inject_permission_request(
         &mut self,
         view: ViewHandle,

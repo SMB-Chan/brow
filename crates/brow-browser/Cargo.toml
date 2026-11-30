@@ -5,9 +5,16 @@ edition.workspace = true
 license.workspace = true
 description = "Browser process logic: tabs, session, permissions, navigation"
 
+[features]
+default = ["debug-hooks"]
+debug-hooks = ["brow-engine/debug-hooks"]
+
 [dependencies]
 brow-ipc = { workspace = true }
 brow-net = { workspace = true }
 brow-engine = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+brow-engine = { workspace = true, features = ["debug-hooks"] }

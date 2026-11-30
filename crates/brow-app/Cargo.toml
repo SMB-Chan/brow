@@ -11,8 +11,9 @@ name = "brow"
 path = "src/main.rs"
 
 [features]
-default = ["wry-backend"]
+default = ["wry-backend", "debug-hooks"]
 wry-backend = ["brow-engine/wry-backend"]
+debug-hooks = ["brow-engine/debug-hooks", "brow-browser/debug-hooks"]
 
 [dependencies]
 brow-ipc = { workspace = true }

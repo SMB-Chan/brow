@@ -188,22 +188,41 @@ impl BrowserSession {
                 self.resolve_permission(engine, req, decision)?;
             }
             ShellCommand::CrashActive => {
-                let view = self.active_view()?;
-                engine.kill_renderer(view).map_err(|e| e.to_string())?;
-                self.pump_engine(engine)?;
+                #[cfg(feature = "debug-hooks")]
+                {
+                    let view = self.active_view()?;
+                    engine
+                        .debug_hooks()
+                        .kill_renderer(view)
+                        .map_err(|e| e.to_string())?;
+                    self.pump_engine(engine)?;
+                }
+                #[cfg(not(feature = "debug-hooks"))]
+                {
+                    return Err("CrashActive requires debug-hooks".into());
+                }
             }
             ShellCommand::RequestPermission { kind } => {
-                let view = self.active_view()?;
-                let origin = self
-                    .tabs
-                    .active_id()
-                    .and_then(|id| self.tabs.get(id))
-                    .map(|t| t.committed_url.clone())
-                    .unwrap_or_else(|| "about:blank".into());
-                engine
-                    .inject_permission_request(view, kind, &origin)
-                    .map_err(|e| e.to_string())?;
-                self.pump_engine(engine)?;
+                #[cfg(feature = "debug-hooks")]
+                {
+                    let view = self.active_view()?;
+                    let origin = self
+                        .tabs
+                        .active_id()
+                        .and_then(|id| self.tabs.get(id))
+                        .map(|t| t.committed_url.clone())
+                        .unwrap_or_else(|| "about:blank".into());
+                    engine
+                        .debug_hooks()
+                        .inject_permission_request(view, kind, &origin)
+                        .map_err(|e| e.to_string())?;
+                    self.pump_engine(engine)?;
+                }
+                #[cfg(not(feature = "debug-hooks"))]
+                {
+                    let _ = kind;
+                    return Err("RequestPermission requires debug-hooks".into());
+                }
             }
         }
         Ok(())

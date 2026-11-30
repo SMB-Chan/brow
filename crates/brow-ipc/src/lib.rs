@@ -90,7 +90,6 @@ pub enum EngineCommand {
         req: PermissionRequestId,
         decision: PermissionDecision,
     },
-    KillRenderer { view: ViewHandle },
 }
 
 /// Host → Session. Always keyed by ViewHandle (I5: drop unknown handles).

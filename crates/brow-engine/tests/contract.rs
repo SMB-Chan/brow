@@ -123,7 +123,7 @@ fn kill_renderer_emits_terminated() {
     let mut host = SimEngineHost::new();
     let view = host.create_view().unwrap();
     let _ = drain_until_idle(&mut host);
-    host.kill_renderer(view).unwrap();
+    host.debug_hooks().kill_renderer(view).unwrap();
     let evs = drain_until_idle(&mut host);
     assert!(evs.iter().any(|e| matches!(
         e,
