@@ -512,9 +512,19 @@ impl BrowserSession {
     pub fn pump_engine(&mut self, engine: &mut dyn EngineHost) -> Result<(), String> {
         let events = engine.drain_events();
         for event in events {
-            self.handle_event(engine, event)?;
+            if let Err(err) = self.handle_event(engine, event) {
+                self.report_error(&err);
+                return Err(err);
+            }
         }
         Ok(())
+    }
+
+    /// Surface a non-shell failure (e.g. pump) into the UI snapshot (F13).
+    pub fn report_error(&mut self, err: &str) {
+        self.last_error = Some(err.to_string());
+        self.status = format!("Error: {err}");
+        self.bump();
     }
 
     fn ensure_view(

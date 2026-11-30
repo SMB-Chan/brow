@@ -151,7 +151,9 @@ fn main() {
                 if let Err(err) = dispatch_shell(&mut browser, &mut engine, msg) {
                     error!(%err, "command failed");
                 }
-                let _ = browser.pump_engine(&mut engine);
+                if let Err(err) = browser.pump_engine(&mut engine) {
+                    error!(%err, "pump failed after shell");
+                }
                 push_shell_state(&shell, &browser, &mut last_ui_version);
             }
             _ => {}
