@@ -4,7 +4,6 @@ mod shell_ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use brow_browser::BrowserSession;
 use brow_engine::{EngineHost, WryEngineHost};
@@ -20,12 +19,12 @@ use wry::{Rect, WebViewBuilder};
 #[derive(Debug)]
 enum UserEvent {
     Shell(ShellMessage),
-    Tick,
+    /// F12: engine callback woke the loop — drain + apply UI.
+    EngineWake,
 }
 
 fn main() {
     // wry child webviews need Xlib; prefer XWayland unless BROW_ALLOW_WAYLAND=1.
-    // P9 will switch to build_gtk + gtk::Fixed; BROW_FORCE_X11 stays as opt-in then.
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && std::env::var_os("BROW_ALLOW_WAYLAND").is_none()
     {
@@ -60,6 +59,11 @@ fn main() {
     );
 
     let mut engine = WryEngineHost::new(window, content_bounds);
+    let wake_proxy = proxy.clone();
+    engine.set_wake(Arc::new(move || {
+        let _ = wake_proxy.send_event(UserEvent::EngineWake);
+    }));
+
     let mut browser = BrowserSession::new();
     engine.set_policy(browser.policy_mut().snapshot());
     let mut last_ui_version = 0u64;
@@ -73,7 +77,6 @@ fn main() {
             size: Size::Logical(LogicalSize::new(logical.width, CHROME_HEIGHT)),
         })
         .with_html(SHELL_HTML)
-        // F4: deny navigations after the initial document is in place.
         .with_navigation_handler(move |url: String| {
             if !shell_loaded_nav.swap(true, Ordering::SeqCst) {
                 return true;
@@ -82,7 +85,6 @@ fn main() {
             false
         })
         .with_ipc_handler(move |req| {
-            // F4: only accept ipc from the shell document itself.
             let uri = req.uri().to_string();
             if !(uri.starts_with("data:")
                 || uri.starts_with("about:")
@@ -104,15 +106,7 @@ fn main() {
     let _ = browser.pump_engine(&mut engine);
     push_shell_state(&shell, &browser, &mut last_ui_version);
 
-    let proxy_tick = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(50));
-        if proxy_tick.send_event(UserEvent::Tick).is_err() {
-            break;
-        }
-    });
-
-    info!("brow shell started (WebKitGTK via wry)");
+    info!("brow shell started (WebKitGTK via wry, wake-on-event)");
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -140,7 +134,7 @@ fn main() {
                     size: Size::Logical(LogicalSize::new(logical.width, CHROME_HEIGHT)),
                 });
             }
-            Event::UserEvent(UserEvent::Tick) => {
+            Event::UserEvent(UserEvent::EngineWake) => {
                 if let Err(err) = browser.pump_engine(&mut engine) {
                     error!(%err, "pump failed");
                 }
@@ -164,10 +158,9 @@ fn dispatch_shell(
     msg: ShellMessage,
 ) -> Result<(), String> {
     match msg {
-        ShellMessage::CreateTab => browser.handle_shell(
-            engine,
-            ShellCommand::CreateTab { url: None },
-        ),
+        ShellMessage::CreateTab => {
+            browser.handle_shell(engine, ShellCommand::CreateTab { url: None })
+        }
         ShellMessage::CloseTab { tab } => {
             browser.handle_shell(engine, ShellCommand::CloseTab { tab: TabId(tab) })
         }

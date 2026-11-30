@@ -110,6 +110,7 @@ dependencies = [
  "brow-browser",
  "brow-ipc",
  "brow-net",
+ "glib",
  "gtk",
  "raw-window-handle",
  "serde",

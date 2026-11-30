@@ -14,7 +14,7 @@ pub use host::{EngineError, EngineHost};
 pub use sim::{SimEngineHost, SimProcessInfo, SimProcessRole};
 
 #[cfg(feature = "wry-backend")]
-pub use wry_host::WryEngineHost;
+pub use wry_host::{EventWake, WryEngineHost};
 
 /// Temporary aliases while call sites migrate off the CEF simulator name.
 pub use sim::{CefEngineHost, CefProcessInfo, CefProcessRole};

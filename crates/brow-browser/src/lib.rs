@@ -365,14 +365,26 @@ impl BrowserSession {
                 }
             }
             EngineEvent::NewWindowRequested { view, url } => {
-                // Minimal: open as new tab (full related_view wiring in P7).
-                let _ = view;
-                let _ = self.handle_shell(
-                    engine,
-                    ShellCommand::CreateTab {
-                        url: Some(url),
-                    },
-                );
+                let opener = self.tabs.tab_for_view(view);
+                let id = self.tabs.allocate(opener);
+                let new_view = engine.create_view().map_err(|e| e.to_string())?;
+                self.tabs.attach_view(id, new_view);
+                self.tabs.activate(id);
+                self.update_visibility(engine)?;
+                // Policy-check then navigate (browser-initiated from shell's perspective).
+                let checked = self
+                    .policy
+                    .check_navigation(&url)
+                    .map_err(|e| e.to_string())?;
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.pending_url = Some(checked.clone());
+                    tab.nav_phase = NavPhase::Started;
+                }
+                engine
+                    .navigate(new_view, &checked)
+                    .map_err(|e| e.to_string())?;
+                self.status = format!("Popup → tab {}", id.0);
+                self.bump();
             }
             EngineEvent::DownloadRequested {
                 view,

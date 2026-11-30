@@ -7,7 +7,7 @@ description = "Embedded engine adapter (WebView / CEF-shaped hosts)"
 
 [features]
 default = []
-wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle", "dep:webkit2gtk", "dep:gtk", "dep:brow-net", "dep:url"]
+wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle", "dep:webkit2gtk", "dep:gtk", "dep:glib", "dep:brow-net", "dep:url"]
 cef-backend = []
 debug-hooks = []
 
@@ -23,6 +23,7 @@ tao = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
 webkit2gtk = { workspace = true, optional = true }
 gtk = { workspace = true, optional = true }
+glib = { version = "0.18", optional = true }
 
 [dev-dependencies]
 brow-browser = { workspace = true }

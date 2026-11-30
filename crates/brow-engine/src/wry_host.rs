@@ -1,8 +1,10 @@
 //! WebKitGTK-backed engine host via wry (+ direct webkit2gtk signals where needed).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use brow_ipc::{
     EngineEvent, Initiator, NavigationId, PermissionDecision, PermissionKind, PermissionRequestId,
@@ -13,17 +15,19 @@ use raw_window_handle::HasWindowHandle;
 use tao::window::Window;
 use tracing::{info, warn};
 use url::Url;
-use webkit2gtk::WebViewExt;
+use webkit2gtk::{PermissionRequestExt, WebViewExt};
 use wry::dpi::Size as WrySize;
-use wry::{Rect, WebView, WebViewBuilder, WebViewExtUnix};
+use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewExtUnix};
 
 use crate::host::{EngineError, EngineHost};
+
+/// Optional wake callback (e.g. EventLoopProxy) — F12 wake-on-event.
+pub type EventWake = Arc<dyn Fn() + Send + Sync>;
 
 struct ViewState {
     webview: WebView,
     crashed: bool,
     active_nav: Option<NavigationId>,
-    /// Browser-initiated pending URL (I1); not used for omnibox from subframe.
     pending_browser_url: Option<String>,
     last_committed_url: String,
 }
@@ -33,11 +37,14 @@ pub struct WryEngineHost {
     views: HashMap<ViewHandle, ViewState>,
     next_view: u64,
     next_nav: u64,
-    next_perm: u64,
+    next_perm: Arc<AtomicU64>,
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
     content_bounds: (f64, f64, f64, f64),
     policy: Arc<RwLock<NavPolicy>>,
+    pending_perms:
+        Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, webkit2gtk::PermissionRequest)>>>,
+    wake: Option<EventWake>,
 }
 
 impl WryEngineHost {
@@ -48,12 +55,18 @@ impl WryEngineHost {
             views: HashMap::new(),
             next_view: 1,
             next_nav: 1,
-            next_perm: 1,
+            next_perm: Arc::new(AtomicU64::new(1)),
             event_tx,
             event_rx,
             content_bounds,
             policy: Arc::new(RwLock::new(NavPolicy::default())),
+            pending_perms: Arc::new(Mutex::new(HashMap::new())),
+            wake: None,
         }
+    }
+
+    pub fn set_wake(&mut self, wake: EventWake) {
+        self.wake = Some(wake);
     }
 
     pub fn set_policy(&self, policy: NavPolicy) {
@@ -76,6 +89,26 @@ impl WryEngineHost {
 
     fn emit(&self, event: EngineEvent) {
         let _ = self.event_tx.send(event);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
+    fn alloc_perm_id(&self) -> PermissionRequestId {
+        PermissionRequestId(self.next_perm.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn deny_pending_for_view(&self, view: ViewHandle) {
+        let mut map = self.pending_perms.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<_> = map
+            .iter()
+            .filter_map(|(id, (v, _))| (*v == view).then_some(*id))
+            .collect();
+        for id in ids {
+            if let Some((_, req)) = map.remove(&id) {
+                req.deny();
+            }
+        }
     }
 
     fn apply_bounds(&self, view: ViewHandle) -> Result<(), EngineError> {
@@ -119,6 +152,13 @@ impl EngineHost for WryEngineHost {
         self.next_view += 1;
 
         let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let push: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |event: EngineEvent| {
+            let _ = tx.send(event);
+            if let Some(w) = &wake {
+                w();
+            }
+        });
         let view_for_load = handle;
         let view_for_term = handle;
         let policy = self.policy.clone();
@@ -132,12 +172,12 @@ impl EngineHost for WryEngineHost {
             })
             .with_visible(false)
             .with_navigation_handler({
-                let tx = tx.clone();
+                let push = push.clone();
                 move |url: String| {
                     let parsed = match Url::parse(&url) {
                         Ok(u) => u,
                         Err(_) => {
-                            let _ = tx.send(EngineEvent::NavigationBlocked {
+                            push(EngineEvent::NavigationBlocked {
                                 view: view_for_load,
                                 url,
                                 reason: "invalid url".into(),
@@ -152,7 +192,7 @@ impl EngineHost for WryEngineHost {
                     match decision {
                         Decision::Allow => true,
                         Decision::Block(reason) => {
-                            let _ = tx.send(EngineEvent::NavigationBlocked {
+                            push(EngineEvent::NavigationBlocked {
                                 view: view_for_load,
                                 url,
                                 reason,
@@ -163,33 +203,61 @@ impl EngineHost for WryEngineHost {
                 }
             })
             .with_document_title_changed_handler({
-                let tx = tx.clone();
+                let push = push.clone();
                 move |title: String| {
-                    let _ = tx.send(EngineEvent::TitleChanged {
+                    push(EngineEvent::TitleChanged {
                         view: view_for_load,
                         title,
                     });
                 }
             })
             .with_on_page_load_handler({
-                let tx = tx.clone();
+                let push = push.clone();
                 move |event, url: String| {
-                    // wry maps Committed→Started, Finished→Finished (F5 awareness).
                     match event {
                         wry::PageLoadEvent::Started => {
-                            let _ = tx.send(EngineEvent::NavCommitted {
+                            push(EngineEvent::NavCommitted {
                                 view: view_for_load,
                                 nav: NavigationId(0),
                                 url,
                             });
                         }
                         wry::PageLoadEvent::Finished => {
-                            let _ = tx.send(EngineEvent::NavFinished {
+                            push(EngineEvent::NavFinished {
                                 view: view_for_load,
                                 nav: NavigationId(0),
                             });
                         }
                     }
+                }
+            })
+            .with_new_window_req_handler({
+                let push = push.clone();
+                move |url: String, _features| {
+                    // Open as Browser-owned tab (related_view Create path needs sync
+                    // host mutation; navigate in a new tab preserves UX for OAuth-like flows).
+                    push(EngineEvent::NewWindowRequested {
+                        view: view_for_load,
+                        url,
+                    });
+                    NewWindowResponse::Deny
+                }
+            })
+            .with_download_started_handler({
+                let push = push.clone();
+                move |url: String, path: &mut PathBuf| {
+                    let suggested = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("download")
+                        .to_string();
+                    push(EngineEvent::DownloadRequested {
+                        view: view_for_load,
+                        url,
+                        suggested_name: suggested,
+                    });
+                    // Deny automatic download; Browser UI owns the decision later.
+                    false
                 }
             })
             .with_url("about:blank");
@@ -203,22 +271,50 @@ impl EngineHost for WryEngineHost {
             .build_as_child(&self.window)
             .map_err(|e| EngineError::Failure(e.to_string()))?;
 
-        // Linux: connect WebKit WebProcess termination directly (not on wry Darwin API).
+        // WebProcess death + permission-request via webkit2gtk.
         {
-            let tx = self.event_tx.clone();
             let wk = webview.webview();
-            wk.connect_web_process_terminated(move |_wv, reason| {
-                let mapped = match reason {
-                    webkit2gtk::WebProcessTerminationReason::Crashed => TerminateReason::Crashed,
-                    webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => {
-                        TerminateReason::OutOfMemory
-                    }
-                    _ => TerminateReason::Killed,
-                };
-                let _ = tx.send(EngineEvent::RendererTerminated {
-                    view: view_for_term,
-                    reason: mapped,
+            {
+                let push = Arc::clone(&push);
+                wk.connect_web_process_terminated(move |_wv, reason| {
+                    let mapped = match reason {
+                        webkit2gtk::WebProcessTerminationReason::Crashed => {
+                            TerminateReason::Crashed
+                        }
+                        webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => {
+                            TerminateReason::OutOfMemory
+                        }
+                        _ => TerminateReason::Killed,
+                    };
+                    push(EngineEvent::RendererTerminated {
+                        view: view_for_term,
+                        reason: mapped,
+                    });
                 });
+            }
+
+            let push = Arc::clone(&push);
+            let pending = self.pending_perms.clone();
+            let next_perm = self.next_perm.clone();
+            let view = handle;
+            wk.connect_permission_request(move |_wv, request| {
+                let kind = map_permission_kind(request);
+                let origin = _wv
+                    .uri()
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| "about:blank".into());
+                let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
+                if let Ok(mut map) = pending.lock() {
+                    map.insert(req, (view, request.clone()));
+                }
+                push(EngineEvent::PermissionRequested {
+                    view,
+                    req,
+                    kind,
+                    origin,
+                });
+                // true = we will resolve asynchronously via allow/deny.
+                true
             });
         }
 
@@ -244,6 +340,7 @@ impl EngineHost for WryEngineHost {
             .views
             .remove(&view)
             .ok_or(EngineError::UnknownView(view))?;
+        self.deny_pending_for_view(view);
         info!(?view, "destroyed wry content view");
         Ok(())
     }
@@ -348,8 +445,17 @@ impl EngineHost for WryEngineHost {
         req: PermissionRequestId,
         decision: PermissionDecision,
     ) -> Result<(), EngineError> {
-        // Full WebKit PermissionRequest wiring lands in P7.
-        info!(?req, ?decision, "permission resolved (shell-side stub)");
+        let mut map = self.pending_perms.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_view, permission)) = map.remove(&req) else {
+            return Err(EngineError::Failure(format!(
+                "unknown permission request {req:?}"
+            )));
+        };
+        match decision {
+            PermissionDecision::Allow => permission.allow(),
+            PermissionDecision::Deny => permission.deny(),
+        }
+        info!(?req, ?decision, "permission resolved via WebKit PermissionRequest");
         Ok(())
     }
 
@@ -403,8 +509,7 @@ impl EngineHost for WryEngineHost {
         origin: &str,
     ) -> Result<(), EngineError> {
         let _ = self.views.get(&view).ok_or(EngineError::UnknownView(view))?;
-        let req = PermissionRequestId(self.next_perm);
-        self.next_perm += 1;
+        let req = self.alloc_perm_id();
         self.emit(EngineEvent::PermissionRequested {
             view,
             req,
@@ -412,5 +517,18 @@ impl EngineHost for WryEngineHost {
             origin: origin.to_string(),
         });
         Ok(())
+    }
+}
+
+fn map_permission_kind(request: &webkit2gtk::PermissionRequest) -> PermissionKind {
+    use glib::object::ObjectExt;
+    if request.is::<webkit2gtk::NotificationPermissionRequest>() {
+        PermissionKind::Notifications
+    } else if request.is::<webkit2gtk::GeolocationPermissionRequest>() {
+        PermissionKind::Geolocation
+    } else if request.is::<webkit2gtk::UserMediaPermissionRequest>() {
+        PermissionKind::Microphone
+    } else {
+        PermissionKind::Clipboard
     }
 }

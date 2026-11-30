@@ -64,6 +64,37 @@ fn permission_queue_fifo_and_resolve() {
 }
 
 #[test]
+fn popup_opens_tab_with_opener() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    let opener_view = session.snapshot().tabs[0].view.unwrap();
+    let opener_tab = session.snapshot().active_tab.unwrap();
+    session
+        .handle_event(
+            &mut engine,
+            brow_ipc::EngineEvent::NewWindowRequested {
+                view: opener_view,
+                url: "https://popup.example/".into(),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    let snap = session.snapshot();
+    assert_eq!(snap.tabs.len(), 2);
+    let popup = snap.tabs.iter().find(|t| t.id != opener_tab).unwrap();
+    assert_eq!(popup.opener, Some(opener_tab));
+}
+
+#[test]
 fn stale_view_events_dropped() {
     let mut engine = SimEngineHost::new();
     let mut session = BrowserSession::new();
