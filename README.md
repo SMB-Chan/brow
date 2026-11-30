@@ -33,7 +33,7 @@ source scripts/dev-env.sh
 cargo run -p brow-app
 ```
 
-On Wayland desktops, `brow` forces X11/XWayland for wry child webviews. To keep the native Wayland session vars untouched for debugging, set `BROW_ALLOW_WAYLAND=1` (child webviews may fail until wry gains Wayland parent support).
+Linux uses wry `build_gtk` into a `gtk::Fixed` (X11 + Wayland). To force the legacy XWayland path, set `BROW_FORCE_X11=1`.
 
 Shell chrome controls:
 

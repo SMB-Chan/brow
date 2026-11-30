@@ -1,4 +1,4 @@
-//! WebKitGTK-backed engine host via wry (+ direct webkit2gtk signals where needed).
+//! WebKitGTK-backed engine host via wry `build_gtk` + `gtk::Fixed` (X11 + Wayland).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,13 +11,14 @@ use brow_ipc::{
     TerminateReason, ViewHandle,
 };
 use brow_net::policy::{check, Decision, Initiator as PolicyInitiator, NavPolicy};
-use raw_window_handle::HasWindowHandle;
 use tao::window::Window;
 use tracing::{info, warn};
 use url::Url;
 use webkit2gtk::{PermissionRequestExt, WebViewExt};
 use wry::dpi::Size as WrySize;
-use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewExtUnix};
+use wry::{
+    NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix,
+};
 
 use crate::host::{EngineError, EngineHost};
 
@@ -34,13 +35,14 @@ struct ViewState {
 
 pub struct WryEngineHost {
     window: Window,
+    fixed: gtk::Fixed,
     views: HashMap<ViewHandle, ViewState>,
-    next_view: u64,
+    next_view: Arc<AtomicU64>,
     next_nav: u64,
     next_perm: Arc<AtomicU64>,
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
-    content_bounds: (f64, f64, f64, f64),
+    content_bounds: Arc<RwLock<(f64, f64, f64, f64)>>,
     policy: Arc<RwLock<NavPolicy>>,
     pending_perms:
         Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, webkit2gtk::PermissionRequest)>>>,
@@ -48,17 +50,18 @@ pub struct WryEngineHost {
 }
 
 impl WryEngineHost {
-    pub fn new(window: Window, content_bounds: (f64, f64, f64, f64)) -> Self {
+    pub fn new(window: Window, fixed: gtk::Fixed, content_bounds: (f64, f64, f64, f64)) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
         Self {
             window,
+            fixed,
             views: HashMap::new(),
-            next_view: 1,
+            next_view: Arc::new(AtomicU64::new(1)),
             next_nav: 1,
             next_perm: Arc::new(AtomicU64::new(1)),
             event_tx,
             event_rx,
-            content_bounds,
+            content_bounds: Arc::new(RwLock::new(content_bounds)),
             policy: Arc::new(RwLock::new(NavPolicy::default())),
             pending_perms: Arc::new(Mutex::new(HashMap::new())),
             wake: None,
@@ -79,8 +82,14 @@ impl WryEngineHost {
         &self.window
     }
 
+    pub fn fixed(&self) -> &gtk::Fixed {
+        &self.fixed
+    }
+
     pub fn set_content_bounds(&mut self, bounds: (f64, f64, f64, f64)) {
-        self.content_bounds = bounds;
+        if let Ok(mut g) = self.content_bounds.write() {
+            *g = bounds;
+        }
         let ids: Vec<ViewHandle> = self.views.keys().copied().collect();
         for id in ids {
             let _ = self.apply_bounds(id);
@@ -96,6 +105,10 @@ impl WryEngineHost {
 
     fn alloc_perm_id(&self) -> PermissionRequestId {
         PermissionRequestId(self.next_perm.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn alloc_view_id(&self) -> ViewHandle {
+        ViewHandle(self.next_view.fetch_add(1, Ordering::SeqCst))
     }
 
     fn deny_pending_for_view(&self, view: ViewHandle) {
@@ -116,7 +129,10 @@ impl WryEngineHost {
             .views
             .get(&view)
             .ok_or(EngineError::UnknownView(view))?;
-        let (x, y, w, h) = self.content_bounds;
+        let (x, y, w, h) = *self
+            .content_bounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let rect = Rect {
             position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(x, y)),
             size: WrySize::Logical(wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0))),
@@ -144,41 +160,79 @@ impl WryEngineHost {
             });
         }
     }
-}
 
-impl EngineHost for WryEngineHost {
-    fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
-        let handle = ViewHandle(self.next_view);
-        self.next_view += 1;
-
-        let tx = self.event_tx.clone();
-        let wake = self.wake.clone();
-        let push: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |event: EngineEvent| {
-            let _ = tx.send(event);
-            if let Some(w) = &wake {
-                w();
+    fn wire_webkit_signals(
+        &self,
+        webview: &WebView,
+        handle: ViewHandle,
+        push: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    ) {
+        let wk = webview.webview();
+        {
+            let push = Arc::clone(&push);
+            wk.connect_web_process_terminated(move |_wv, reason| {
+                let mapped = match reason {
+                    webkit2gtk::WebProcessTerminationReason::Crashed => TerminateReason::Crashed,
+                    webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => {
+                        TerminateReason::OutOfMemory
+                    }
+                    _ => TerminateReason::Killed,
+                };
+                push(EngineEvent::RendererTerminated {
+                    view: handle,
+                    reason: mapped,
+                });
+            });
+        }
+        let push = Arc::clone(&push);
+        let pending = self.pending_perms.clone();
+        let next_perm = self.next_perm.clone();
+        wk.connect_permission_request(move |_wv, request| {
+            let kind = map_permission_kind(request);
+            let origin = _wv
+                .uri()
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "about:blank".into());
+            let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
+            if let Ok(mut map) = pending.lock() {
+                map.insert(req, (handle, request.clone()));
             }
+            push(EngineEvent::PermissionRequested {
+                view: handle,
+                req,
+                kind,
+                origin,
+            });
+            true
         });
-        let view_for_load = handle;
-        let view_for_term = handle;
-        let policy = self.policy.clone();
+    }
 
-        let (x, y, w, h) = self.content_bounds;
-        // F1/F2: navigation_handler = policy only; never update omnibox here.
+    fn build_content_builder(
+        &self,
+        handle: ViewHandle,
+        push: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> WebViewBuilder<'_> {
+        let (x, y, w, h) = *self
+            .content_bounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let policy = self.policy.clone();
+        let bounds = Rect {
+            position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(x, y)),
+            size: WrySize::Logical(wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0))),
+        };
+
         let builder = WebViewBuilder::new()
-            .with_bounds(Rect {
-                position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(x, y)),
-                size: WrySize::Logical(wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0))),
-            })
+            .with_bounds(bounds)
             .with_visible(false)
             .with_navigation_handler({
-                let push = push.clone();
+                let push = Arc::clone(&push);
                 move |url: String| {
                     let parsed = match Url::parse(&url) {
                         Ok(u) => u,
                         Err(_) => {
                             push(EngineEvent::NavigationBlocked {
-                                view: view_for_load,
+                                view: handle,
                                 url,
                                 reason: "invalid url".into(),
                             });
@@ -193,7 +247,7 @@ impl EngineHost for WryEngineHost {
                         Decision::Allow => true,
                         Decision::Block(reason) => {
                             push(EngineEvent::NavigationBlocked {
-                                view: view_for_load,
+                                view: handle,
                                 url,
                                 reason,
                             });
@@ -203,48 +257,31 @@ impl EngineHost for WryEngineHost {
                 }
             })
             .with_document_title_changed_handler({
-                let push = push.clone();
+                let push = Arc::clone(&push);
                 move |title: String| {
-                    push(EngineEvent::TitleChanged {
-                        view: view_for_load,
-                        title,
-                    });
+                    push(EngineEvent::TitleChanged { view: handle, title });
                 }
             })
             .with_on_page_load_handler({
-                let push = push.clone();
-                move |event, url: String| {
-                    match event {
-                        wry::PageLoadEvent::Started => {
-                            push(EngineEvent::NavCommitted {
-                                view: view_for_load,
-                                nav: NavigationId(0),
-                                url,
-                            });
-                        }
-                        wry::PageLoadEvent::Finished => {
-                            push(EngineEvent::NavFinished {
-                                view: view_for_load,
-                                nav: NavigationId(0),
-                            });
-                        }
+                let push = Arc::clone(&push);
+                move |event, url: String| match event {
+                    wry::PageLoadEvent::Started => {
+                        push(EngineEvent::NavCommitted {
+                            view: handle,
+                            nav: NavigationId(0),
+                            url,
+                        });
+                    }
+                    wry::PageLoadEvent::Finished => {
+                        push(EngineEvent::NavFinished {
+                            view: handle,
+                            nav: NavigationId(0),
+                        });
                     }
                 }
             })
-            .with_new_window_req_handler({
-                let push = push.clone();
-                move |url: String, _features| {
-                    // Open as Browser-owned tab (related_view Create path needs sync
-                    // host mutation; navigate in a new tab preserves UX for OAuth-like flows).
-                    push(EngineEvent::NewWindowRequested {
-                        view: view_for_load,
-                        url,
-                    });
-                    NewWindowResponse::Deny
-                }
-            })
             .with_download_started_handler({
-                let push = push.clone();
+                let push = Arc::clone(&push);
                 move |url: String, path: &mut PathBuf| {
                     let suggested = path
                         .file_name()
@@ -252,71 +289,47 @@ impl EngineHost for WryEngineHost {
                         .unwrap_or("download")
                         .to_string();
                     push(EngineEvent::DownloadRequested {
-                        view: view_for_load,
+                        view: handle,
                         url,
                         suggested_name: suggested,
                     });
-                    // Deny automatic download; Browser UI owns the decision later.
                     false
                 }
-            })
-            .with_url("about:blank");
-
-        let _ = self
-            .window
-            .window_handle()
-            .map_err(|e| EngineError::Failure(e.to_string()))?;
-
-        let webview = builder
-            .build_as_child(&self.window)
-            .map_err(|e| EngineError::Failure(e.to_string()))?;
-
-        // WebProcess death + permission-request via webkit2gtk.
-        {
-            let wk = webview.webview();
-            {
-                let push = Arc::clone(&push);
-                wk.connect_web_process_terminated(move |_wv, reason| {
-                    let mapped = match reason {
-                        webkit2gtk::WebProcessTerminationReason::Crashed => {
-                            TerminateReason::Crashed
-                        }
-                        webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => {
-                            TerminateReason::OutOfMemory
-                        }
-                        _ => TerminateReason::Killed,
-                    };
-                    push(EngineEvent::RendererTerminated {
-                        view: view_for_term,
-                        reason: mapped,
-                    });
-                });
-            }
-
-            let push = Arc::clone(&push);
-            let pending = self.pending_perms.clone();
-            let next_perm = self.next_perm.clone();
-            let view = handle;
-            wk.connect_permission_request(move |_wv, request| {
-                let kind = map_permission_kind(request);
-                let origin = _wv
-                    .uri()
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| "about:blank".into());
-                let req = PermissionRequestId(next_perm.fetch_add(1, Ordering::SeqCst));
-                if let Ok(mut map) = pending.lock() {
-                    map.insert(req, (view, request.clone()));
-                }
-                push(EngineEvent::PermissionRequested {
-                    view,
-                    req,
-                    kind,
-                    origin,
-                });
-                // true = we will resolve asynchronously via allow/deny.
-                true
             });
-        }
+
+        // related_view Create needs capturing gtk::Fixed in a Send+Sync wry handler,
+        // which the gtk-rs types forbid without broader unsafe. Fall back to Deny +
+        // Session-owned tab (created_view=None); opener relation is recorded in Session.
+        builder
+            .with_new_window_req_handler(move |url: String, _features| {
+                push(EngineEvent::NewWindowRequested {
+                    view: handle,
+                    url,
+                    created_view: None,
+                });
+                NewWindowResponse::Deny
+            })
+            .with_url("about:blank")
+    }
+}
+
+impl EngineHost for WryEngineHost {
+    fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
+        let handle = self.alloc_view_id();
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let push: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |event: EngineEvent| {
+            let _ = tx.send(event);
+            if let Some(w) = &wake {
+                w();
+            }
+        });
+
+        let builder = self.build_content_builder(handle, Arc::clone(&push));
+        let webview = builder
+            .build_gtk(&self.fixed)
+            .map_err(|e| EngineError::Failure(e.to_string()))?;
+        self.wire_webkit_signals(&webview, handle, push);
 
         self.views.insert(
             handle,
@@ -331,7 +344,7 @@ impl EngineHost for WryEngineHost {
 
         self.emit(EngineEvent::ViewCreated { view: handle });
         self.emit_history(handle);
-        info!(?handle, "created wry content view");
+        info!(?handle, "created gtk content view");
         Ok(handle)
     }
 
@@ -341,7 +354,7 @@ impl EngineHost for WryEngineHost {
             .remove(&view)
             .ok_or(EngineError::UnknownView(view))?;
         self.deny_pending_for_view(view);
-        info!(?view, "destroyed wry content view");
+        info!(?view, "destroyed gtk content view");
         Ok(())
     }
 
@@ -477,7 +490,6 @@ impl EngineHost for WryEngineHost {
         for view in history_views {
             self.emit_history(view);
         }
-        // Pull any HistoryChanged emitted above.
         while let Ok(ev) = self.event_rx.try_recv() {
             events.push(ev);
         }
@@ -491,10 +503,8 @@ impl EngineHost for WryEngineHost {
             .ok_or(EngineError::UnknownView(view))?;
         state.crashed = true;
         let _ = state.webview.set_visible(false);
-        // Prefer real terminate when available.
         state.webview.webview().terminate_web_process();
         warn!(?view, "requested web process terminate");
-        // Fallback event if signal is slow/missing in tests.
         self.emit(EngineEvent::RendererTerminated {
             view,
             reason: TerminateReason::Killed,

@@ -145,8 +145,11 @@ pub enum EngineEvent {
         origin: String,
     },
     NewWindowRequested {
+        /// Opener content view.
         view: ViewHandle,
         url: String,
+        /// If the host already created a related view (with_related_view), attach this.
+        created_view: Option<ViewHandle>,
     },
     DownloadRequested {
         view: ViewHandle,

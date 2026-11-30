@@ -84,6 +84,7 @@ dependencies = [
  "brow-engine",
  "brow-ipc",
  "brow-net",
+ "gtk",
  "serde",
  "serde_json",
  "tao",

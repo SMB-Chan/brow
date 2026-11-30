@@ -8,26 +8,25 @@ use std::sync::Arc;
 use brow_browser::BrowserSession;
 use brow_engine::{EngineHost, WryEngineHost};
 use brow_ipc::{PermissionDecision, PermissionKind, PermissionRequestId, ShellCommand, TabId};
+use gtk::prelude::*;
 use shell_ui::{ShellMessage, CHROME_HEIGHT, SHELL_HTML};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use tao::platform::unix::WindowExtUnix;
 use tao::window::WindowBuilder;
 use tracing::{error, info};
 use wry::dpi::{LogicalPosition, LogicalSize, Size};
-use wry::{Rect, WebViewBuilder};
+use wry::{Rect, WebViewBuilder, WebViewBuilderExtUnix};
 
 #[derive(Debug)]
 enum UserEvent {
     Shell(ShellMessage),
-    /// F12: engine callback woke the loop — drain + apply UI.
     EngineWake,
 }
 
 fn main() {
-    // wry child webviews need Xlib; prefer XWayland unless BROW_ALLOW_WAYLAND=1.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var_os("BROW_ALLOW_WAYLAND").is_none()
-    {
+    // Default: native Wayland/X11 via build_gtk. Opt into legacy XWayland force with BROW_FORCE_X11=1.
+    if std::env::var_os("BROW_FORCE_X11").is_some() {
         std::env::set_var("GDK_BACKEND", "x11");
         std::env::remove_var("WAYLAND_DISPLAY");
     }
@@ -48,6 +47,14 @@ fn main() {
         .build(&event_loop)
         .expect("create window");
 
+    let fixed = {
+        let fixed = gtk::Fixed::new();
+        let vbox = window.default_vbox().expect("tao default_vbox");
+        vbox.pack_start(&fixed, true, true, 0);
+        fixed.show_all();
+        fixed
+    };
+
     let size = window.inner_size();
     let scale = window.scale_factor();
     let logical = size.to_logical::<f64>(scale);
@@ -58,7 +65,7 @@ fn main() {
         (logical.height - CHROME_HEIGHT).max(1.0),
     );
 
-    let mut engine = WryEngineHost::new(window, content_bounds);
+    let mut engine = WryEngineHost::new(window, fixed, content_bounds);
     let wake_proxy = proxy.clone();
     engine.set_wake(Arc::new(move || {
         let _ = wake_proxy.send_event(UserEvent::EngineWake);
@@ -99,14 +106,14 @@ fn main() {
                 let _ = proxy_shell.send_event(UserEvent::Shell(msg));
             }
         })
-        .build_as_child(engine.window())
+        .build_gtk(engine.fixed())
         .expect("shell webview");
 
     browser.ensure_initial_tab(&mut engine);
     let _ = browser.pump_engine(&mut engine);
     push_shell_state(&shell, &browser, &mut last_ui_version);
 
-    info!("brow shell started (WebKitGTK via wry, wake-on-event)");
+    info!("brow shell started (build_gtk + Fixed; BROW_FORCE_X11 for legacy XWayland)");
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;

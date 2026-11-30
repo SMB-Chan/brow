@@ -84,6 +84,7 @@ fn popup_opens_tab_with_opener() {
             brow_ipc::EngineEvent::NewWindowRequested {
                 view: opener_view,
                 url: "https://popup.example/".into(),
+                created_view: None,
             },
         )
         .unwrap();
