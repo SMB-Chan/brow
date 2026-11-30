@@ -33,6 +33,8 @@ source scripts/dev-env.sh
 cargo run -p brow-app
 ```
 
+On Wayland desktops, `brow` forces X11/XWayland for wry child webviews. To keep the native Wayland session vars untouched for debugging, set `BROW_ALLOW_WAYLAND=1` (child webviews may fail until wry gains Wayland parent support).
+
 Shell chrome controls:
 
 - Tabs / URL bar / back-forward / reload

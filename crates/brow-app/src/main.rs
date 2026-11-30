@@ -22,6 +22,15 @@ enum UserEvent {
 }
 
 fn main() {
+    // wry's WebKitGTK backend needs an Xlib window handle for child webviews.
+    // On Wayland sessions, prefer XWayland unless the user opts out.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("BROW_ALLOW_WAYLAND").is_none()
+    {
+        std::env::set_var("GDK_BACKEND", "x11");
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
