@@ -11,10 +11,14 @@ use brow_ipc::{
     TerminateReason, ViewHandle,
 };
 use brow_net::policy::{check, Decision, Initiator as PolicyInitiator, NavPolicy};
+use glib::object::Cast;
 use tao::window::Window;
 use tracing::{info, warn};
 use url::Url;
-use webkit2gtk::{LoadEvent, PermissionRequestExt, WebViewExt};
+use webkit2gtk::{
+    LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, PermissionRequestExt,
+    PolicyDecisionExt, PolicyDecisionType, URIRequestExt, WebViewExt,
+};
 use wry::dpi::Size as WrySize;
 use wry::{
     NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix,
@@ -214,6 +218,74 @@ impl WryEngineHost {
             });
         }
 
+        // Main-frame decide-policy (P6 / I2): enforce NavPolicy for Navigation/NewWindow.
+        {
+            let push = Arc::clone(&push);
+            let policy = self.policy.clone();
+            let nav = Arc::clone(&nav);
+            wk.connect_decide_policy(move |_wv, decision, decision_type| {
+                match decision_type {
+                    PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {}
+                    _ => return false,
+                }
+                let Some(nav_decision) = decision.downcast_ref::<NavigationPolicyDecision>() else {
+                    return false;
+                };
+                let Some(mut action) = nav_decision.navigation_action() else {
+                    return false;
+                };
+                // Main frame only: named frames keep WebKit's default policy.
+                if let Some(name) = action.frame_name() {
+                    if !name.is_empty() {
+                        return false;
+                    }
+                }
+                let Some(request) = action.request() else {
+                    return false;
+                };
+                let Some(uri) = request.uri() else {
+                    return false;
+                };
+                let url_str = uri.as_str();
+                let Ok(parsed) = Url::parse(url_str) else {
+                    decision.ignore();
+                    push(EngineEvent::NavigationBlocked {
+                        view: handle,
+                        url: url_str.to_string(),
+                        reason: "invalid url".into(),
+                    });
+                    return true;
+                };
+                let initiator = {
+                    let slot = nav.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.pending_browser_url.as_deref() == Some(url_str) {
+                        PolicyInitiator::Browser
+                    } else {
+                        PolicyInitiator::Renderer
+                    }
+                };
+                let verdict = policy
+                    .read()
+                    .map(|p| check(&parsed, initiator, &p))
+                    .unwrap_or(Decision::Allow);
+                match verdict {
+                    Decision::Allow => {
+                        decision.use_();
+                        true
+                    }
+                    Decision::Block(reason) => {
+                        decision.ignore();
+                        push(EngineEvent::NavigationBlocked {
+                            view: handle,
+                            url: url_str.to_string(),
+                            reason,
+                        });
+                        true
+                    }
+                }
+            });
+        }
+
         // Direct load-changed/failed (F5): real NavigationId + correct Started→Committed→Finished.
         let next_nav = self.next_nav.clone();
         {
@@ -328,53 +400,23 @@ impl WryEngineHost {
             .content_bounds
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let policy = self.policy.clone();
         let bounds = Rect {
             position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(x, y)),
             size: WrySize::Logical(wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0))),
         };
 
+        // Policy runs in connect_decide_policy (main-frame). wry navigation_handler removed
+        // to avoid duplicate NavigationBlocked events.
         let builder = WebViewBuilder::new()
             .with_bounds(bounds)
             .with_visible(false)
-            .with_navigation_handler({
-                let push = Arc::clone(&push);
-                move |url: String| {
-                    let parsed = match Url::parse(&url) {
-                        Ok(u) => u,
-                        Err(_) => {
-                            push(EngineEvent::NavigationBlocked {
-                                view: handle,
-                                url,
-                                reason: "invalid url".into(),
-                            });
-                            return false;
-                        }
-                    };
-                    let decision = policy
-                        .read()
-                        .map(|p| check(&parsed, PolicyInitiator::Renderer, &p))
-                        .unwrap_or(Decision::Allow);
-                    match decision {
-                        Decision::Allow => true,
-                        Decision::Block(reason) => {
-                            push(EngineEvent::NavigationBlocked {
-                                view: handle,
-                                url,
-                                reason,
-                            });
-                            false
-                        }
-                    }
-                }
-            })
             .with_document_title_changed_handler({
                 let push = Arc::clone(&push);
                 move |title: String| {
                     push(EngineEvent::TitleChanged { view: handle, title });
                 }
             })
-            // load-changed/failed wired in `wire_webkit_signals` (real NavigationId).
+            // load-changed/failed + decide-policy wired in `wire_webkit_signals`.
             .with_download_started_handler({
                 let push = Arc::clone(&push);
                 move |url: String, path: &mut PathBuf| {
