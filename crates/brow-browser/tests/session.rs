@@ -1,5 +1,5 @@
 use brow_browser::BrowserSession;
-use brow_engine::SimEngineHost;
+use brow_engine::{EngineHost, SimEngineHost};
 use brow_ipc::{PermissionDecision, ShellCommand};
 
 #[test]
