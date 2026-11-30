@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/brow-ipc",
+    "crates/brow-net",
+    "crates/brow-engine",
+    "crates/brow-browser",
+    "crates/brow-app",
+]
+default-members = ["crates/brow-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["brow"]
+
+[workspace.dependencies]
+brow-ipc = { path = "crates/brow-ipc" }
+brow-net = { path = "crates/brow-net" }
+brow-engine = { path = "crates/brow-engine" }
+brow-browser = { path = "crates/brow-browser" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wry = "0.53"
+tao = "0.34"
+raw-window-handle = "0.6"

@@ -1,0 +1,24 @@
+[package]
+name = "brow-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded engine adapter (WebView / CEF-shaped hosts)"
+
+[features]
+default = []
+wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle"]
+cef-backend = []
+
+[dependencies]
+brow-ipc = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+wry = { workspace = true, optional = true }
+tao = { workspace = true, optional = true }
+raw-window-handle = { workspace = true, optional = true }
+
+[dev-dependencies]
+brow-browser = { workspace = true }
+tracing-subscriber = { workspace = true }

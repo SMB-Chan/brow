@@ -1,0 +1,9 @@
+[package]
+name = "brow-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser-side network and navigation policy (engine still performs HTTP)"
+
+[dependencies]
+thiserror = { workspace = true }

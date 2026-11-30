@@ -1,0 +1,27 @@
+[package]
+name = "brow-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "brow browser shell entrypoint"
+default-run = "brow"
+
+[[bin]]
+name = "brow"
+path = "src/main.rs"
+
+[features]
+default = ["wry-backend"]
+wry-backend = ["brow-engine/wry-backend"]
+
+[dependencies]
+brow-ipc = { workspace = true }
+brow-net = { workspace = true }
+brow-engine = { workspace = true }
+brow-browser = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tao = { workspace = true }
+wry = { workspace = true }
+serde_json = "1"
