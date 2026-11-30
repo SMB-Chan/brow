@@ -27,6 +27,8 @@ pub trait EngineHost {
         req: PermissionRequestId,
         decision: PermissionDecision,
     ) -> Result<(), EngineError>;
+    /// Resume a download the Browser UI allowed (after an earlier deny-in-handler).
+    fn begin_download(&mut self, view: ViewHandle, url: &str) -> Result<(), EngineError>;
     fn execute(&mut self, cmd: EngineCommand) -> Result<Option<ViewHandle>, EngineError> {
         match cmd {
             EngineCommand::CreateView => self.create_view().map(Some),

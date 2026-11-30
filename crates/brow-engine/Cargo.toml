@@ -8,7 +8,7 @@ description = "Embedded engine adapter (WebView / CEF-shaped hosts)"
 [features]
 default = []
 wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle", "dep:webkit2gtk", "dep:gtk", "dep:glib", "dep:brow-net", "dep:url"]
-# Reserved for a future real CEF host (not the Sim test double).
+# P10: enables CefHost scaffold (no cef crate linked yet — see docs/cef_spike.md).
 cef-backend = []
 debug-hooks = []
 

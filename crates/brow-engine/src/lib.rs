@@ -2,13 +2,16 @@
 //!
 //! - `webkitgtk_host` / WebKitGTK: production embed (feature `wry-backend`)
 //! - `sim`: deterministic test double (always available)
-//! - future `cef-backend`: real CEF behind the same [`EngineHost`] trait
+//! - `cef_host`: P10 CEF scaffold (feature `cef-backend`; see `docs/cef_spike.md`)
 
 mod host;
 pub mod sim;
 
 #[cfg(feature = "wry-backend")]
 pub mod webkitgtk_host;
+
+#[cfg(feature = "cef-backend")]
+pub mod cef_host;
 
 #[cfg(feature = "wry-backend")]
 #[doc(hidden)]
@@ -26,3 +29,6 @@ pub use webkitgtk_host::{EventWake, WebKitGtkHost};
 
 #[cfg(feature = "wry-backend")]
 pub type WryEngineHost = WebKitGtkHost;
+
+#[cfg(feature = "cef-backend")]
+pub use cef_host::CefHost;

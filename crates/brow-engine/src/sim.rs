@@ -310,6 +310,11 @@ impl EngineHost for SimEngineHost {
         Ok(())
     }
 
+    fn begin_download(&mut self, view: ViewHandle, _url: &str) -> Result<(), EngineError> {
+        let _ = self.views.get(&view).ok_or(EngineError::UnknownView(view))?;
+        Ok(())
+    }
+
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         self.flush_pending();
         let mut events = Vec::new();

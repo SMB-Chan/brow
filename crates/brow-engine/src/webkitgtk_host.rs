@@ -1,14 +1,14 @@
 //! WebKitGTK-backed engine host via wry `build_gtk` + `gtk::Fixed` (X11 + Wayland).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 
 use brow_ipc::{
-    EngineEvent, Initiator, NavigationId, PermissionDecision, PermissionKind, PermissionRequestId,
-    TerminateReason, ViewHandle,
+    DownloadRequestId, EngineEvent, Initiator, NavigationId, PermissionDecision, PermissionKind,
+    PermissionRequestId, TerminateReason, ViewHandle,
 };
 use brow_net::policy::{check, Decision, Initiator as PolicyInitiator, NavPolicy};
 use glib::object::Cast;
@@ -94,12 +94,15 @@ pub struct WebKitGtkHost {
     next_view: Arc<AtomicU64>,
     next_nav: Arc<AtomicU64>,
     next_perm: Arc<AtomicU64>,
+    next_download: Arc<AtomicU64>,
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
     content_bounds: Arc<RwLock<(f64, f64, f64, f64)>>,
     policy: Arc<RwLock<NavPolicy>>,
     pending_perms: Arc<Mutex<HashMap<PermissionRequestId, (ViewHandle, SendPerm)>>>,
     pending_popups: Arc<Mutex<Vec<PendingPopup>>>,
+    /// URLs the Browser UI already allowed; next download_started for these returns true.
+    allowed_downloads: Arc<Mutex<HashSet<String>>>,
     wake: Option<EventWake>,
 }
 
@@ -113,12 +116,14 @@ impl WebKitGtkHost {
             next_view: Arc::new(AtomicU64::new(1)),
             next_nav: Arc::new(AtomicU64::new(1)),
             next_perm: Arc::new(AtomicU64::new(1)),
+            next_download: Arc::new(AtomicU64::new(1)),
             event_tx,
             event_rx,
             content_bounds: Arc::new(RwLock::new(content_bounds)),
             policy: Arc::new(RwLock::new(NavPolicy::default())),
             pending_perms: Arc::new(Mutex::new(HashMap::new())),
             pending_popups: Arc::new(Mutex::new(Vec::new())),
+            allowed_downloads: Arc::new(Mutex::new(HashSet::new())),
             wake: None,
         }
     }
@@ -517,14 +522,23 @@ impl WebKitGtkHost {
             // load-changed/failed + decide-policy wired in `wire_webkit_signals`.
             .with_download_started_handler({
                 let push = Arc::clone(&push);
+                let allowed = self.allowed_downloads.clone();
+                let next_download = self.next_download.clone();
                 move |url: String, path: &mut PathBuf| {
+                    if let Ok(mut set) = allowed.lock() {
+                        if set.remove(&url) {
+                            return true;
+                        }
+                    }
                     let suggested = path
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("download")
                         .to_string();
+                    let req = DownloadRequestId(next_download.fetch_add(1, Ordering::SeqCst));
                     push(EngineEvent::DownloadRequested {
                         view: handle,
+                        req,
                         url,
                         suggested_name: suggested,
                     });
@@ -782,6 +796,23 @@ impl EngineHost for WebKitGtkHost {
             PermissionDecision::Deny => permission.deny(),
         }
         info!(?req, ?decision, "permission resolved via WebKit PermissionRequest");
+        Ok(())
+    }
+
+    fn begin_download(&mut self, view: ViewHandle, url: &str) -> Result<(), EngineError> {
+        self.absorb_pending_popups();
+        let state = self
+            .views
+            .get(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Err(EngineError::Failure("view crashed".into()));
+        }
+        if let Ok(mut set) = self.allowed_downloads.lock() {
+            set.insert(url.to_string());
+        }
+        let _ = state.webview.webview().download_uri(url);
+        info!(?view, %url, "begin_download via download_uri");
         Ok(())
     }
 

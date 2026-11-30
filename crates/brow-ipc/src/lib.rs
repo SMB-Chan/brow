@@ -15,6 +15,9 @@ pub struct NavigationId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PermissionRequestId(pub u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DownloadRequestId(pub u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Initiator {
     Browser,
@@ -68,6 +71,10 @@ pub enum ShellCommand {
     Stop,
     ResolvePermission {
         req: PermissionRequestId,
+        decision: PermissionDecision,
+    },
+    ResolveDownload {
+        req: DownloadRequestId,
         decision: PermissionDecision,
     },
     /// debug-hooks: simulate renderer death on the active tab
@@ -152,6 +159,7 @@ pub enum EngineEvent {
     },
     DownloadRequested {
         view: ViewHandle,
+        req: DownloadRequestId,
         url: String,
         suggested_name: String,
     },

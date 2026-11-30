@@ -13,7 +13,7 @@ Chrome-class **browser shell** experiment in Rust. The HTML/CSS/JS engine is **n
 | `brow-net` | Navigation policy only (HTTP stays in the engine) |
 
 Default engine backend: **WebKitGTK via wry** (`WebKitGtkHost`).  
-Future swap target: real CEF behind `cef-backend` (same `EngineHost` API). Demo/test hooks need `debug-hooks`.
+Future swap target: real CEF behind `cef-backend` (same `EngineHost` API; stub + notes in `docs/cef_spike.md`). Demo/test hooks need `debug-hooks`.
 
 ## Requirements (Linux)
 

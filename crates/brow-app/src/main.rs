@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use brow_browser::BrowserSession;
 use brow_engine::{EngineHost, WebKitGtkHost};
-use brow_ipc::{PermissionDecision, PermissionKind, PermissionRequestId, ShellCommand, TabId};
+use brow_ipc::{
+    DownloadRequestId, PermissionDecision, PermissionKind, PermissionRequestId, ShellCommand, TabId,
+};
 use gtk::prelude::*;
 use shell_ui::{ShellMessage, CHROME_HEIGHT, SHELL_HTML};
 use tao::event::{Event, WindowEvent};
@@ -200,6 +202,23 @@ fn dispatch_shell(
                 engine,
                 ShellCommand::ResolvePermission {
                     req: PermissionRequestId(prompt.req.0),
+                    decision,
+                },
+            )
+        }
+        ShellMessage::ResolveDownload { decision } => {
+            let prompt = browser
+                .snapshot()
+                .download_prompt
+                .ok_or_else(|| "no pending download".to_string())?;
+            let decision = match decision.as_str() {
+                "allow" => PermissionDecision::Allow,
+                _ => PermissionDecision::Deny,
+            };
+            browser.handle_shell(
+                engine,
+                ShellCommand::ResolveDownload {
+                    req: DownloadRequestId(prompt.req.0),
                     decision,
                 },
             )

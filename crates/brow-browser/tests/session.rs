@@ -133,6 +133,53 @@ fn popup_with_created_view_attaches_without_extra_navigate() {
 }
 
 #[test]
+fn download_prompt_queue_and_resolve() {
+    use brow_ipc::{DownloadRequestId, EngineEvent, PermissionDecision};
+
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    let view = session.snapshot().tabs[0].view.unwrap();
+
+    session
+        .handle_event(
+            &mut engine,
+            EngineEvent::DownloadRequested {
+                view,
+                req: DownloadRequestId(7),
+                url: "https://example.com/file.zip".into(),
+                suggested_name: "file.zip".into(),
+            },
+        )
+        .unwrap();
+    let snap = session.snapshot();
+    assert!(snap.permission_prompt.is_none());
+    let dl = snap.download_prompt.expect("download prompt");
+    assert_eq!(dl.req, DownloadRequestId(7));
+    assert_eq!(dl.suggested_name, "file.zip");
+
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::ResolveDownload {
+                req: DownloadRequestId(7),
+                decision: PermissionDecision::Deny,
+            },
+        )
+        .unwrap();
+    assert!(session.snapshot().download_prompt.is_none());
+    assert!(session.snapshot().status.contains("denied"));
+}
+
+#[test]
 fn stale_view_events_dropped() {
     let mut engine = SimEngineHost::new();
     let mut session = BrowserSession::new();

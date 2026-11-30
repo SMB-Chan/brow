@@ -8,13 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brow_engine::EngineHost;
 use brow_ipc::{
-    EngineEvent, Initiator, NavPhase, PermissionDecision, PermissionRequestId, ShellCommand, TabId,
-    TerminateReason, ViewHandle,
+    DownloadRequestId, EngineEvent, Initiator, NavPhase, PermissionDecision, PermissionRequestId,
+    ShellCommand, TabId, TerminateReason, ViewHandle,
 };
 use brow_net::NetworkPolicy;
 use tracing::{info, warn};
 
-pub use permission::{PermissionPrompt, PermissionRecord};
+pub use permission::{DownloadPrompt, PermissionPrompt, PermissionRecord};
 pub use tab::{Tab, TabManager};
 
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub struct UiSnapshot {
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
     pub permission_prompt: Option<PermissionPrompt>,
+    pub download_prompt: Option<DownloadPrompt>,
     pub status: String,
     pub last_error: Option<String>,
 }
@@ -33,6 +34,7 @@ pub struct BrowserSession {
     /// Per-tab FIFO of pending permission prompts (I3).
     permission_queues: std::collections::HashMap<TabId, VecDeque<PermissionPrompt>>,
     permission_log: Vec<PermissionRecord>,
+    download_queues: std::collections::HashMap<TabId, VecDeque<DownloadPrompt>>,
     status: String,
     last_error: Option<String>,
     ui_version: u64,
@@ -53,6 +55,7 @@ impl BrowserSession {
             policy: NetworkPolicy::default(),
             permission_queues: std::collections::HashMap::new(),
             permission_log: Vec::new(),
+            download_queues: std::collections::HashMap::new(),
             status: "Ready".into(),
             last_error: None,
             ui_version: 1,
@@ -70,8 +73,13 @@ impl BrowserSession {
 
     pub fn snapshot(&self) -> UiSnapshot {
         let active = self.tabs.active_id();
-        let prompt = active.and_then(|id| {
+        let permission_prompt = active.and_then(|id| {
             self.permission_queues
+                .get(&id)
+                .and_then(|q| q.front().cloned())
+        });
+        let download_prompt = active.and_then(|id| {
+            self.download_queues
                 .get(&id)
                 .and_then(|q| q.front().cloned())
         });
@@ -79,7 +87,8 @@ impl BrowserSession {
             version: self.ui_version,
             tabs: self.tabs.tabs().to_vec(),
             active_tab: active,
-            permission_prompt: prompt,
+            permission_prompt,
+            download_prompt,
             status: self.status.clone(),
             last_error: self.last_error.clone(),
         }
@@ -152,6 +161,7 @@ impl BrowserSession {
                     }
                 }
                 self.permission_queues.remove(&tab);
+                self.download_queues.remove(&tab);
                 self.update_visibility(engine)?;
                 self.status = format!("Tab {} closed", tab.0);
                 self.bump();
@@ -186,6 +196,9 @@ impl BrowserSession {
             }
             ShellCommand::ResolvePermission { req, decision } => {
                 self.resolve_permission(engine, req, decision)?;
+            }
+            ShellCommand::ResolveDownload { req, decision } => {
+                self.resolve_download(engine, req, decision)?;
             }
             ShellCommand::CrashActive => {
                 #[cfg(feature = "debug-hooks")]
@@ -421,12 +434,22 @@ impl BrowserSession {
             }
             EngineEvent::DownloadRequested {
                 view,
+                req,
                 url,
                 suggested_name,
             } => {
-                let _ = view;
-                self.status = format!("Download: {suggested_name} ({url})");
-                self.bump();
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    self.download_queues.entry(tab_id).or_default().push_back(
+                        DownloadPrompt {
+                            req,
+                            tab_id,
+                            url: url.clone(),
+                            suggested_name: suggested_name.clone(),
+                        },
+                    );
+                    self.status = format!("Download: {suggested_name}");
+                    self.bump();
+                }
             }
         }
         Ok(())
@@ -515,6 +538,43 @@ impl BrowserSession {
         Ok(())
     }
 
+    fn resolve_download(
+        &mut self,
+        engine: &mut dyn EngineHost,
+        req: DownloadRequestId,
+        decision: PermissionDecision,
+    ) -> Result<(), String> {
+        let mut found: Option<(TabId, DownloadPrompt)> = None;
+        for (tab_id, q) in self.download_queues.iter_mut() {
+            if let Some(pos) = q.iter().position(|p| p.req == req) {
+                let prompt = q.remove(pos).expect("position valid");
+                found = Some((*tab_id, prompt));
+                break;
+            }
+        }
+        let Some((_tab_id, prompt)) = found else {
+            return Err(format!("unknown download request {req:?}"));
+        };
+        let view = self
+            .tabs
+            .get(prompt.tab_id)
+            .and_then(|t| t.view)
+            .ok_or_else(|| "download tab has no view".to_string())?;
+        match decision {
+            PermissionDecision::Allow => {
+                engine
+                    .begin_download(view, &prompt.url)
+                    .map_err(|e| e.to_string())?;
+                self.status = format!("Downloading {}", prompt.suggested_name);
+            }
+            PermissionDecision::Deny => {
+                self.status = format!("Download denied: {}", prompt.suggested_name);
+            }
+        }
+        self.bump();
+        Ok(())
+    }
+
     fn auto_deny_all(&mut self, tab_id: TabId) {
         if let Some(mut q) = self.permission_queues.remove(&tab_id) {
             while let Some(p) = q.pop_front() {
@@ -526,6 +586,7 @@ impl BrowserSession {
                 });
             }
         }
+        self.download_queues.remove(&tab_id);
     }
 
     pub fn pump_engine(&mut self, engine: &mut dyn EngineHost) -> Result<(), String> {

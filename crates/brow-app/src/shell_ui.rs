@@ -94,8 +94,16 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
   document.getElementById('reload').onclick = () => ipc({ type: 'reload' });
   document.getElementById('crash').onclick = () => ipc({ type: 'crash_active' });
   document.getElementById('perm').onclick = () => ipc({ type: 'request_permission', kind: 'notifications' });
-  document.getElementById('allow').onclick = () => ipc({ type: 'resolve_permission', decision: 'allow' });
-  document.getElementById('deny').onclick = () => ipc({ type: 'resolve_permission', decision: 'deny' });
+  document.getElementById('allow').onclick = () => {
+    const kind = promptEl.dataset.kind || 'permission';
+    if (kind === 'download') ipc({ type: 'resolve_download', decision: 'allow' });
+    else ipc({ type: 'resolve_permission', decision: 'allow' });
+  };
+  document.getElementById('deny').onclick = () => {
+    const kind = promptEl.dataset.kind || 'permission';
+    if (kind === 'download') ipc({ type: 'resolve_download', decision: 'deny' });
+    else ipc({ type: 'resolve_permission', decision: 'deny' });
+  };
 
   window.browApplyState = (state) => {
     if (typeof state.version === 'number' && state.version <= lastVersion) return;
@@ -126,10 +134,17 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
     statusEl.textContent = (state.last_error ? ('ERR: ' + state.last_error + ' | ') : '') + (state.status || '');
     if (state.permission_prompt) {
       promptEl.classList.add('show');
+      promptEl.dataset.kind = 'permission';
       promptText.textContent = state.permission_prompt.kind + ' for ' + state.permission_prompt.origin;
       promptEl.dataset.req = state.permission_prompt.req;
+    } else if (state.download_prompt) {
+      promptEl.classList.add('show');
+      promptEl.dataset.kind = 'download';
+      promptText.textContent = 'Download ' + state.download_prompt.suggested_name + ' from ' + state.download_prompt.url;
+      promptEl.dataset.req = state.download_prompt.req;
     } else {
       promptEl.classList.remove('show');
+      delete promptEl.dataset.kind;
     }
   };
 </script>
@@ -149,6 +164,7 @@ pub enum ShellMessage {
     CrashActive,
     RequestPermission { kind: String },
     ResolvePermission { decision: String },
+    ResolveDownload { decision: String },
 }
 
 pub fn snapshot_json(snap: &UiSnapshot) -> String {
@@ -176,12 +192,21 @@ pub fn snapshot_json(snap: &UiSnapshot) -> String {
             "origin": p.origin,
         })
     });
+    let download = snap.download_prompt.as_ref().map(|d| {
+        serde_json::json!({
+            "req": d.req.0,
+            "tab_id": d.tab_id.0,
+            "url": d.url,
+            "suggested_name": d.suggested_name,
+        })
+    });
 
     serde_json::json!({
         "version": snap.version,
         "tabs": tabs,
         "active_tab": snap.active_tab.map(|t| t.0),
         "permission_prompt": prompt,
+        "download_prompt": download,
         "status": snap.status,
         "last_error": snap.last_error,
     })
