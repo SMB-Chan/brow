@@ -9,13 +9,8 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <style>
   :root {
-    --bg: #1b1f24;
-    --panel: #252b33;
-    --text: #e8eef5;
-    --muted: #9aa7b5;
-    --accent: #3d8bfd;
-    --danger: #d45454;
-    --border: #343b45;
+    --bg: #1b1f24; --panel: #252b33; --text: #e8eef5; --muted: #9aa7b5;
+    --accent: #3d8bfd; --danger: #d45454; --border: #343b45;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -28,8 +23,7 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
   .wrap { display: flex; flex-direction: column; height: 100%; padding: 8px 10px 6px; gap: 6px; }
   .tabs { display: flex; gap: 4px; align-items: center; overflow-x: auto; }
   .tab {
-    display: flex; align-items: center; gap: 6px;
-    max-width: 180px; padding: 6px 10px;
+    display: flex; align-items: center; gap: 6px; max-width: 180px; padding: 6px 10px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
     color: var(--muted); cursor: pointer;
   }
@@ -65,13 +59,13 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
   <div class="wrap">
     <div class="tabs" id="tabs"></div>
     <div class="nav">
-      <button id="back" title="Back">←</button>
-      <button id="forward" title="Forward">→</button>
-      <button id="reload" title="Reload">⟳</button>
+      <button id="back">←</button>
+      <button id="forward">→</button>
+      <button id="reload">⟳</button>
       <input id="url" placeholder="Search or enter address" />
       <button id="go">Go</button>
-      <button id="crash" title="Simulate renderer crash">Crash</button>
-      <button id="perm" title="Permission prompt">Perm</button>
+      <button id="crash">Crash</button>
+      <button id="perm">Perm</button>
     </div>
     <div class="prompt" id="prompt">
       <span id="prompt-text"></span>
@@ -81,6 +75,7 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
     <div class="status" id="status"></div>
   </div>
 <script>
+  let lastVersion = -1;
   const ipc = (msg) => window.ipc.postMessage(JSON.stringify(msg));
   const tabsEl = document.getElementById('tabs');
   const urlEl = document.getElementById('url');
@@ -90,9 +85,9 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
   const backBtn = document.getElementById('back');
   const forwardBtn = document.getElementById('forward');
 
-  document.getElementById('go').onclick = () => ipc({ type: 'navigate', url: urlEl.value });
+  document.getElementById('go').onclick = () => ipc({ type: 'navigate', input: urlEl.value });
   urlEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') ipc({ type: 'navigate', url: urlEl.value });
+    if (e.key === 'Enter') ipc({ type: 'navigate', input: urlEl.value });
   });
   backBtn.onclick = () => ipc({ type: 'go_back' });
   forwardBtn.onclick = () => ipc({ type: 'go_forward' });
@@ -103,37 +98,36 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
   document.getElementById('deny').onclick = () => ipc({ type: 'resolve_permission', decision: 'deny' });
 
   window.browApplyState = (state) => {
+    if (typeof state.version === 'number' && state.version <= lastVersion) return;
+    lastVersion = state.version || 0;
     tabsEl.innerHTML = '';
     for (const tab of state.tabs) {
       const el = document.createElement('div');
       el.className = 'tab' + (state.active_tab === tab.id ? ' active' : '');
       const title = document.createElement('span');
       title.className = 'title';
-      title.textContent = tab.crashed ? ('⚠ ' + tab.title) : tab.title;
-      title.onclick = () => ipc({ type: 'activate_tab', tab_id: tab.id });
+      title.textContent = tab.sad ? ('⚠ ' + tab.title) : tab.title;
+      title.onclick = () => ipc({ type: 'activate_tab', tab: tab.id });
       const x = document.createElement('button');
       x.className = 'x';
       x.textContent = '×';
-      x.onclick = (e) => { e.stopPropagation(); ipc({ type: 'close_tab', tab_id: tab.id }); };
-      el.appendChild(title);
-      el.appendChild(x);
-      tabsEl.appendChild(el);
+      x.onclick = (e) => { e.stopPropagation(); ipc({ type: 'close_tab', tab: tab.id }); };
+      el.appendChild(title); el.appendChild(x); tabsEl.appendChild(el);
       if (state.active_tab === tab.id) {
-        if (document.activeElement !== urlEl) urlEl.value = tab.url;
+        if (document.activeElement !== urlEl) urlEl.value = tab.display_url;
         backBtn.disabled = !tab.can_go_back;
         forwardBtn.disabled = !tab.can_go_forward;
       }
     }
     const neo = document.createElement('button');
-    neo.className = 'new-tab';
-    neo.textContent = '+';
+    neo.className = 'new-tab'; neo.textContent = '+';
     neo.onclick = () => ipc({ type: 'create_tab' });
     tabsEl.appendChild(neo);
-
-    statusEl.textContent = state.status || '';
+    statusEl.textContent = (state.last_error ? ('ERR: ' + state.last_error + ' | ') : '') + (state.status || '');
     if (state.permission_prompt) {
       promptEl.classList.add('show');
       promptText.textContent = state.permission_prompt.kind + ' for ' + state.permission_prompt.origin;
+      promptEl.dataset.req = state.permission_prompt.req;
     } else {
       promptEl.classList.remove('show');
     }
@@ -146,9 +140,9 @@ pub const SHELL_HTML: &str = r#"<!DOCTYPE html>
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShellMessage {
     CreateTab,
-    CloseTab { tab_id: u64 },
-    ActivateTab { tab_id: u64 },
-    Navigate { url: String },
+    CloseTab { tab: u64 },
+    ActivateTab { tab: u64 },
+    Navigate { input: String },
     GoBack,
     GoForward,
     Reload,
@@ -165,8 +159,9 @@ pub fn snapshot_json(snap: &UiSnapshot) -> String {
             serde_json::json!({
                 "id": t.id.0,
                 "title": t.title,
-                "url": t.url,
-                "crashed": t.crashed,
+                "display_url": t.display_url(),
+                "nav_phase": format!("{:?}", t.nav_phase),
+                "sad": t.sad,
                 "can_go_back": t.can_go_back,
                 "can_go_forward": t.can_go_forward,
             })
@@ -175,6 +170,7 @@ pub fn snapshot_json(snap: &UiSnapshot) -> String {
 
     let prompt = snap.permission_prompt.as_ref().map(|p| {
         serde_json::json!({
+            "req": p.req.0,
             "tab_id": p.tab_id.0,
             "kind": format!("{:?}", p.kind).to_lowercase(),
             "origin": p.origin,
@@ -182,10 +178,12 @@ pub fn snapshot_json(snap: &UiSnapshot) -> String {
     });
 
     serde_json::json!({
+        "version": snap.version,
         "tabs": tabs,
         "active_tab": snap.active_tab.map(|t| t.0),
         "permission_prompt": prompt,
         "status": snap.status,
+        "last_error": snap.last_error,
     })
     .to_string()
 }

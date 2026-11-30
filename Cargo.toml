@@ -27,3 +27,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wry = "0.53"
 tao = "0.34"
 raw-window-handle = "0.6"
+url = "2"
+webkit2gtk = { version = "2.0.1", features = ["v2_40"] }
+gtk = "0.18"

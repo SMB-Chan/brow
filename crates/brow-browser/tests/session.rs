@@ -1,0 +1,99 @@
+use brow_browser::BrowserSession;
+use brow_engine::SimEngineHost;
+use brow_ipc::{PermissionDecision, ShellCommand};
+
+#[test]
+fn crash_recreate_uses_committed_url_and_fresh_handle() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+
+    let before = session.snapshot().tabs[0].view;
+    session
+        .handle_shell(&mut engine, ShellCommand::CrashActive)
+        .unwrap();
+    let after = session.snapshot();
+    assert_ne!(before, after.tabs[0].view);
+    assert!(after.status.contains("recovered") || after.tabs[0].view.is_some());
+    assert_eq!(after.tabs[0].committed_url, "https://example.com/");
+}
+
+#[test]
+fn permission_queue_fifo_and_resolve() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: Some("https://example.com/".into()),
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::RequestPermission {
+                kind: brow_ipc::PermissionKind::Notifications,
+            },
+        )
+        .unwrap();
+    let snap = session.snapshot();
+    let req = snap.permission_prompt.expect("prompt").req;
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::ResolvePermission {
+                req,
+                decision: PermissionDecision::Allow,
+            },
+        )
+        .unwrap();
+    assert!(session.snapshot().permission_prompt.is_none());
+    assert_eq!(session.permission_log().len(), 1);
+}
+
+#[test]
+fn stale_view_events_dropped() {
+    let mut engine = SimEngineHost::new();
+    let mut session = BrowserSession::new();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CreateTab {
+                url: None,
+            },
+        )
+        .unwrap();
+    session.pump_engine(&mut engine).unwrap();
+    let view = session.snapshot().tabs[0].view.unwrap();
+    session
+        .handle_shell(
+            &mut engine,
+            ShellCommand::CloseTab {
+                tab: session.snapshot().active_tab.unwrap(),
+            },
+        )
+        .unwrap();
+    // Manually inject a stale event.
+    session
+        .handle_event(
+            &mut engine,
+            brow_ipc::EngineEvent::TitleChanged {
+                view,
+                title: "stale".into(),
+            },
+        )
+        .unwrap();
+    assert!(session.snapshot().tabs.iter().all(|t| t.title != "stale"));
+}

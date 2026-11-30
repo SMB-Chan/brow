@@ -1,37 +1,43 @@
-//! wry / WebKitGTK-backed engine host (default on Linux).
+//! WebKitGTK-backed engine host via wry (+ direct webkit2gtk signals where needed).
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 
-use brow_ipc::{EngineEvent, NavState, PermissionDecision, PermissionKind, TabId, ViewHandle};
+use brow_ipc::{
+    EngineEvent, Initiator, NavigationId, PermissionDecision, PermissionKind, PermissionRequestId,
+    TerminateReason, ViewHandle,
+};
+use brow_net::policy::{check, Decision, Initiator as PolicyInitiator, NavPolicy};
 use raw_window_handle::HasWindowHandle;
 use tao::window::Window;
 use tracing::{info, warn};
+use url::Url;
+use webkit2gtk::WebViewExt;
 use wry::dpi::Size as WrySize;
-use wry::Rect;
-use wry::{WebView, WebViewBuilder};
+use wry::{Rect, WebView, WebViewBuilder, WebViewExtUnix};
 
 use crate::host::{EngineError, EngineHost};
 
 struct ViewState {
-    tab_id: TabId,
     webview: WebView,
-    url: String,
     crashed: bool,
-    history: Vec<String>,
-    history_index: isize,
+    active_nav: Option<NavigationId>,
+    /// Browser-initiated pending URL (I1); not used for omnibox from subframe.
+    pending_browser_url: Option<String>,
+    last_committed_url: String,
 }
 
-/// Embedded WebView host. Content views are child webviews of `window`.
 pub struct WryEngineHost {
     window: Window,
     views: HashMap<ViewHandle, ViewState>,
-    tab_to_view: HashMap<TabId, ViewHandle>,
     next_view: u64,
+    next_nav: u64,
+    next_perm: u64,
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
-    /// Logical pixel rect for content webviews (below browser chrome).
-    content_bounds: (f64, f64, f64, f64), // x, y, w, h
+    content_bounds: (f64, f64, f64, f64),
+    policy: Arc<RwLock<NavPolicy>>,
 }
 
 impl WryEngineHost {
@@ -40,11 +46,19 @@ impl WryEngineHost {
         Self {
             window,
             views: HashMap::new(),
-            tab_to_view: HashMap::new(),
             next_view: 1,
+            next_nav: 1,
+            next_perm: 1,
             event_tx,
             event_rx,
             content_bounds,
+            policy: Arc::new(RwLock::new(NavPolicy::default())),
+        }
+    }
+
+    pub fn set_policy(&self, policy: NavPolicy) {
+        if let Ok(mut guard) = self.policy.write() {
+            *guard = policy;
         }
     }
 
@@ -58,10 +72,6 @@ impl WryEngineHost {
         for id in ids {
             let _ = self.apply_bounds(id);
         }
-    }
-
-    pub fn view_for_tab(&self, tab_id: TabId) -> Option<ViewHandle> {
-        self.tab_to_view.get(&tab_id).copied()
     }
 
     fn emit(&self, event: EngineEvent) {
@@ -85,39 +95,36 @@ impl WryEngineHost {
         Ok(())
     }
 
-    fn with_view_mut<R>(
-        &mut self,
-        view: ViewHandle,
-        f: impl FnOnce(&mut ViewState) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let state = self
-            .views
-            .get_mut(&view)
-            .ok_or(EngineError::UnknownView(view))?;
-        if state.crashed {
-            return Err(EngineError::Failure(format!(
-                "view {view:?} crashed; recreate the tab view"
-            )));
+    fn alloc_nav(&mut self) -> NavigationId {
+        let id = NavigationId(self.next_nav);
+        self.next_nav += 1;
+        id
+    }
+
+    fn emit_history(&self, view: ViewHandle) {
+        if let Some(state) = self.views.get(&view) {
+            let wk = state.webview.webview();
+            self.emit(EngineEvent::HistoryChanged {
+                view,
+                can_back: wk.can_go_back(),
+                can_fwd: wk.can_go_forward(),
+            });
         }
-        f(state)
     }
 }
 
 impl EngineHost for WryEngineHost {
-    fn create_view(&mut self, tab_id: TabId) -> Result<ViewHandle, EngineError> {
-        if let Some(existing) = self.tab_to_view.get(&tab_id).copied() {
-            return Ok(existing);
-        }
-
+    fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
         let handle = ViewHandle(self.next_view);
         self.next_view += 1;
 
         let tx = self.event_tx.clone();
-        let tab_for_title = tab_id;
-        let tab_for_nav = tab_id;
-        let tab_for_load = tab_id;
+        let view_for_load = handle;
+        let view_for_term = handle;
+        let policy = self.policy.clone();
 
         let (x, y, w, h) = self.content_bounds;
+        // F1/F2: navigation_handler = policy only; never update omnibox here.
         let builder = WebViewBuilder::new()
             .with_bounds(Rect {
                 position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(x, y)),
@@ -127,22 +134,39 @@ impl EngineHost for WryEngineHost {
             .with_navigation_handler({
                 let tx = tx.clone();
                 move |url: String| {
-                    let _ = tx.send(EngineEvent::UrlChanged {
-                        tab_id: tab_for_nav,
-                        url,
-                    });
-                    let _ = tx.send(EngineEvent::NavStateChanged {
-                        tab_id: tab_for_nav,
-                        state: NavState::Loading,
-                    });
-                    true
+                    let parsed = match Url::parse(&url) {
+                        Ok(u) => u,
+                        Err(_) => {
+                            let _ = tx.send(EngineEvent::NavigationBlocked {
+                                view: view_for_load,
+                                url,
+                                reason: "invalid url".into(),
+                            });
+                            return false;
+                        }
+                    };
+                    let decision = policy
+                        .read()
+                        .map(|p| check(&parsed, PolicyInitiator::Renderer, &p))
+                        .unwrap_or(Decision::Allow);
+                    match decision {
+                        Decision::Allow => true,
+                        Decision::Block(reason) => {
+                            let _ = tx.send(EngineEvent::NavigationBlocked {
+                                view: view_for_load,
+                                url,
+                                reason,
+                            });
+                            false
+                        }
+                    }
                 }
             })
             .with_document_title_changed_handler({
                 let tx = tx.clone();
                 move |title: String| {
                     let _ = tx.send(EngineEvent::TitleChanged {
-                        tab_id: tab_for_title,
+                        view: view_for_load,
                         title,
                     });
                 }
@@ -150,25 +174,19 @@ impl EngineHost for WryEngineHost {
             .with_on_page_load_handler({
                 let tx = tx.clone();
                 move |event, url: String| {
+                    // wry maps Committed→Started, Finished→Finished (F5 awareness).
                     match event {
                         wry::PageLoadEvent::Started => {
-                            let _ = tx.send(EngineEvent::UrlChanged {
-                                tab_id: tab_for_load,
+                            let _ = tx.send(EngineEvent::NavCommitted {
+                                view: view_for_load,
+                                nav: NavigationId(0),
                                 url,
-                            });
-                            let _ = tx.send(EngineEvent::NavStateChanged {
-                                tab_id: tab_for_load,
-                                state: NavState::Loading,
                             });
                         }
                         wry::PageLoadEvent::Finished => {
-                            let _ = tx.send(EngineEvent::UrlChanged {
-                                tab_id: tab_for_load,
-                                url,
-                            });
-                            let _ = tx.send(EngineEvent::NavStateChanged {
-                                tab_id: tab_for_load,
-                                state: NavState::Committed,
+                            let _ = tx.send(EngineEvent::NavFinished {
+                                view: view_for_load,
+                                nav: NavigationId(0),
                             });
                         }
                     }
@@ -176,7 +194,6 @@ impl EngineHost for WryEngineHost {
             })
             .with_url("about:blank");
 
-        // Ensure window handle is valid before building child webview.
         let _ = self
             .window
             .window_handle()
@@ -186,185 +203,153 @@ impl EngineHost for WryEngineHost {
             .build_as_child(&self.window)
             .map_err(|e| EngineError::Failure(e.to_string()))?;
 
+        // Linux: connect WebKit WebProcess termination directly (not on wry Darwin API).
+        {
+            let tx = self.event_tx.clone();
+            let wk = webview.webview();
+            wk.connect_web_process_terminated(move |_wv, reason| {
+                let mapped = match reason {
+                    webkit2gtk::WebProcessTerminationReason::Crashed => TerminateReason::Crashed,
+                    webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => {
+                        TerminateReason::OutOfMemory
+                    }
+                    _ => TerminateReason::Killed,
+                };
+                let _ = tx.send(EngineEvent::RendererTerminated {
+                    view: view_for_term,
+                    reason: mapped,
+                });
+            });
+        }
+
         self.views.insert(
             handle,
             ViewState {
-                tab_id,
                 webview,
-                url: "about:blank".into(),
                 crashed: false,
-                history: vec!["about:blank".into()],
-                history_index: 0,
+                active_nav: None,
+                pending_browser_url: None,
+                last_committed_url: "about:blank".into(),
             },
         );
-        self.tab_to_view.insert(tab_id, handle);
 
-        self.emit(EngineEvent::ViewCreated {
-            tab_id,
-            view: handle,
-        });
-        self.emit(EngineEvent::CanNavigateHistory {
-            tab_id,
-            can_go_back: false,
-            can_go_forward: false,
-        });
-
-        info!(?tab_id, ?handle, "created wry content view");
+        self.emit(EngineEvent::ViewCreated { view: handle });
+        self.emit_history(handle);
+        info!(?handle, "created wry content view");
         Ok(handle)
     }
 
     fn destroy_view(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        let state = self
+        let _state = self
             .views
             .remove(&view)
             .ok_or(EngineError::UnknownView(view))?;
-        self.tab_to_view.remove(&state.tab_id);
-        info!(?view, tab = ?state.tab_id, "destroyed wry content view");
+        info!(?view, "destroyed wry content view");
         Ok(())
     }
 
     fn navigate(&mut self, view: ViewHandle, url: &str) -> Result<(), EngineError> {
-        let tab_id = self
+        let nav = self.alloc_nav();
+        let state = self
             .views
-            .get(&view)
-            .ok_or(EngineError::UnknownView(view))?
-            .tab_id;
-        self.with_view_mut(view, |state| {
-            state
-                .webview
-                .load_url(url)
-                .map_err(|e| EngineError::Failure(e.to_string()))?;
-            state.url = url.to_string();
-            // Truncate forward history on new navigation.
-            let next_index = (state.history_index + 1) as usize;
-            if next_index < state.history.len() {
-                state.history.truncate(next_index);
-            }
-            state.history.push(url.to_string());
-            state.history_index = (state.history.len() as isize) - 1;
-            Ok(())
-        })?;
-
-        let (back, forward) = self.history_flags(view);
-        self.emit(EngineEvent::CanNavigateHistory {
-            tab_id,
-            can_go_back: back,
-            can_go_forward: forward,
+            .get_mut(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Err(EngineError::Failure(
+                "view crashed; destroy and recreate".into(),
+            ));
+        }
+        state.active_nav = Some(nav);
+        state.pending_browser_url = Some(url.to_string());
+        state
+            .webview
+            .load_url(url)
+            .map_err(|e| EngineError::Failure(e.to_string()))?;
+        self.emit(EngineEvent::NavStarted {
+            view,
+            nav,
+            url: url.to_string(),
+            initiator: Initiator::Browser,
         });
         Ok(())
     }
 
     fn go_back(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        let tab_id = self
+        let state = self
             .views
             .get(&view)
-            .ok_or(EngineError::UnknownView(view))?
-            .tab_id;
-        let url = self.with_view_mut(view, |state| {
-            if state.history_index <= 0 {
-                return Ok(None);
-            }
-            state.history_index -= 1;
-            let url = state.history[state.history_index as usize].clone();
-            state
-                .webview
-                .load_url(&url)
-                .map_err(|e| EngineError::Failure(e.to_string()))?;
-            state.url = url.clone();
-            Ok(Some(url))
-        })?;
-        if url.is_some() {
-            let (back, forward) = self.history_flags(view);
-            self.emit(EngineEvent::CanNavigateHistory {
-                tab_id,
-                can_go_back: back,
-                can_go_forward: forward,
-            });
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Err(EngineError::Failure("view crashed".into()));
+        }
+        let wk = state.webview.webview();
+        if wk.can_go_back() {
+            wk.go_back();
         }
         Ok(())
     }
 
     fn go_forward(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        let tab_id = self
+        let state = self
             .views
             .get(&view)
-            .ok_or(EngineError::UnknownView(view))?
-            .tab_id;
-        let url = self.with_view_mut(view, |state| {
-            if state.history_index + 1 >= state.history.len() as isize {
-                return Ok(None);
-            }
-            state.history_index += 1;
-            let url = state.history[state.history_index as usize].clone();
-            state
-                .webview
-                .load_url(&url)
-                .map_err(|e| EngineError::Failure(e.to_string()))?;
-            state.url = url.clone();
-            Ok(Some(url))
-        })?;
-        if url.is_some() {
-            let (back, forward) = self.history_flags(view);
-            self.emit(EngineEvent::CanNavigateHistory {
-                tab_id,
-                can_go_back: back,
-                can_go_forward: forward,
-            });
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Err(EngineError::Failure("view crashed".into()));
+        }
+        let wk = state.webview.webview();
+        if wk.can_go_forward() {
+            wk.go_forward();
         }
         Ok(())
     }
 
     fn reload(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        self.with_view_mut(view, |state| {
-            let url = state.url.clone();
-            state
-                .webview
-                .load_url(&url)
-                .map_err(|e| EngineError::Failure(e.to_string()))
-        })
+        let state = self
+            .views
+            .get(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed {
+            return Err(EngineError::Failure("view crashed".into()));
+        }
+        let url = state.last_committed_url.clone();
+        state
+            .webview
+            .load_url(&url)
+            .map_err(|e| EngineError::Failure(e.to_string()))?;
+        Ok(())
+    }
+
+    fn stop(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        let state = self
+            .views
+            .get(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        state.webview.webview().stop_loading();
+        Ok(())
     }
 
     fn set_visible(&mut self, view: ViewHandle, visible: bool) -> Result<(), EngineError> {
-        self.with_view_mut(view, |state| {
-            state
-                .webview
-                .set_visible(visible)
-                .map_err(|e| EngineError::Failure(e.to_string()))
-        })
+        let state = self
+            .views
+            .get_mut(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        if state.crashed && visible {
+            return Err(EngineError::Failure("view crashed".into()));
+        }
+        state
+            .webview
+            .set_visible(visible)
+            .map_err(|e| EngineError::Failure(e.to_string()))
     }
 
     fn resolve_permission(
         &mut self,
-        view: ViewHandle,
-        kind: PermissionKind,
+        req: PermissionRequestId,
         decision: PermissionDecision,
     ) -> Result<(), EngineError> {
-        let tab_id = self
-            .views
-            .get(&view)
-            .ok_or(EngineError::UnknownView(view))?
-            .tab_id;
-        // WebKitGTK permission APIs vary; shell records the decision and notifies.
-        info!(?tab_id, ?kind, ?decision, "permission resolved by browser shell");
-        let _ = view;
-        Ok(())
-    }
-
-    fn simulate_crash(&mut self, view: ViewHandle, reason: &str) -> Result<(), EngineError> {
-        let tab_id = {
-            let state = self
-                .views
-                .get_mut(&view)
-                .ok_or(EngineError::UnknownView(view))?;
-            state.crashed = true;
-            let _ = state.webview.set_visible(false);
-            state.tab_id
-        };
-        warn!(?tab_id, ?view, %reason, "simulated renderer crash");
-        self.emit(EngineEvent::Crash {
-            tab_id,
-            reason: reason.to_string(),
-        });
+        // Full WebKit PermissionRequest wiring lands in P7.
+        info!(?req, ?decision, "permission resolved (shell-side stub)");
         Ok(())
     }
 
@@ -373,29 +358,59 @@ impl EngineHost for WryEngineHost {
         while let Ok(ev) = self.event_rx.try_recv() {
             events.push(ev);
         }
+        let mut history_views = Vec::new();
+        for ev in &events {
+            if let EngineEvent::NavCommitted { view, url, .. } = ev {
+                if let Some(state) = self.views.get_mut(view) {
+                    state.last_committed_url = url.clone();
+                    state.pending_browser_url = None;
+                }
+                history_views.push(*view);
+            }
+        }
+        for view in history_views {
+            self.emit_history(view);
+        }
+        // Pull any HistoryChanged emitted above.
+        while let Ok(ev) = self.event_rx.try_recv() {
+            events.push(ev);
+        }
         events
     }
-}
 
-impl WryEngineHost {
-    fn history_flags(&self, view: ViewHandle) -> (bool, bool) {
-        self.views
-            .get(&view)
-            .map(|s| {
-                (
-                    s.history_index > 0,
-                    s.history_index + 1 < s.history.len() as isize,
-                )
-            })
-            .unwrap_or((false, false))
+    fn kill_renderer(&mut self, view: ViewHandle) -> Result<(), EngineError> {
+        let state = self
+            .views
+            .get_mut(&view)
+            .ok_or(EngineError::UnknownView(view))?;
+        state.crashed = true;
+        let _ = state.webview.set_visible(false);
+        // Prefer real terminate when available.
+        state.webview.webview().terminate_web_process();
+        warn!(?view, "requested web process terminate");
+        // Fallback event if signal is slow/missing in tests.
+        self.emit(EngineEvent::RendererTerminated {
+            view,
+            reason: TerminateReason::Killed,
+        });
+        Ok(())
     }
 
-    /// Request a permission prompt as if the page asked (for shell experiments).
-    pub fn request_permission_prompt(&self, tab_id: TabId, kind: PermissionKind, origin: &str) {
+    fn inject_permission_request(
+        &mut self,
+        view: ViewHandle,
+        kind: PermissionKind,
+        origin: &str,
+    ) -> Result<(), EngineError> {
+        let _ = self.views.get(&view).ok_or(EngineError::UnknownView(view))?;
+        let req = PermissionRequestId(self.next_perm);
+        self.next_perm += 1;
         self.emit(EngineEvent::PermissionRequested {
-            tab_id,
+            view,
+            req,
             kind,
             origin: origin.to_string(),
         });
+        Ok(())
     }
 }

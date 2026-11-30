@@ -2,11 +2,13 @@
 
 mod shell_ui;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use brow_browser::BrowserSession;
 use brow_engine::{EngineHost, WryEngineHost};
-use brow_ipc::{BrowserCommand, PermissionDecision, PermissionKind, TabId};
+use brow_ipc::{PermissionDecision, PermissionKind, PermissionRequestId, ShellCommand, TabId};
 use shell_ui::{ShellMessage, CHROME_HEIGHT, SHELL_HTML};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
@@ -22,8 +24,8 @@ enum UserEvent {
 }
 
 fn main() {
-    // wry's WebKitGTK backend needs an Xlib window handle for child webviews.
-    // On Wayland sessions, prefer XWayland unless the user opts out.
+    // wry child webviews need Xlib; prefer XWayland unless BROW_ALLOW_WAYLAND=1.
+    // P9 will switch to build_gtk + gtk::Fixed; BROW_FORCE_X11 stays as opt-in then.
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && std::env::var_os("BROW_ALLOW_WAYLAND").is_none()
     {
@@ -59,16 +61,38 @@ fn main() {
 
     let mut engine = WryEngineHost::new(window, content_bounds);
     let mut browser = BrowserSession::new();
+    engine.set_policy(browser.policy_mut().snapshot());
+    let mut last_ui_version = 0u64;
 
-    // Shell chrome webview (tabs / URL bar) sits above content views.
     let proxy_shell = proxy.clone();
+    let shell_loaded = Arc::new(AtomicBool::new(false));
+    let shell_loaded_nav = shell_loaded.clone();
     let shell = WebViewBuilder::new()
         .with_bounds(Rect {
             position: wry::dpi::Position::Logical(LogicalPosition::new(0.0, 0.0)),
             size: Size::Logical(LogicalSize::new(logical.width, CHROME_HEIGHT)),
         })
         .with_html(SHELL_HTML)
+        // F4: deny navigations after the initial document is in place.
+        .with_navigation_handler(move |url: String| {
+            if !shell_loaded_nav.swap(true, Ordering::SeqCst) {
+                return true;
+            }
+            tracing::warn!(%url, "blocked shell navigation");
+            false
+        })
         .with_ipc_handler(move |req| {
+            // F4: only accept ipc from the shell document itself.
+            let uri = req.uri().to_string();
+            if !(uri.starts_with("data:")
+                || uri.starts_with("about:")
+                || uri.starts_with("http://localhost")
+                || uri == "null"
+                || uri.is_empty())
+            {
+                tracing::warn!(%uri, "rejected shell ipc from unexpected uri");
+                return;
+            }
             if let Ok(msg) = serde_json::from_str::<ShellMessage>(req.body()) {
                 let _ = proxy_shell.send_event(UserEvent::Shell(msg));
             }
@@ -78,9 +102,8 @@ fn main() {
 
     browser.ensure_initial_tab(&mut engine);
     let _ = browser.pump_engine(&mut engine);
-    push_shell_state(&shell, &browser);
+    push_shell_state(&shell, &browser, &mut last_ui_version);
 
-    // Periodic pump for engine callbacks.
     let proxy_tick = proxy.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -121,25 +144,18 @@ fn main() {
                 if let Err(err) = browser.pump_engine(&mut engine) {
                     error!(%err, "pump failed");
                 }
-                push_shell_state(&shell, &browser);
+                push_shell_state(&shell, &browser, &mut last_ui_version);
             }
             Event::UserEvent(UserEvent::Shell(msg)) => {
                 if let Err(err) = dispatch_shell(&mut browser, &mut engine, msg) {
                     error!(%err, "command failed");
-                    browser_status_fallback(&mut browser, err);
                 }
                 let _ = browser.pump_engine(&mut engine);
-                push_shell_state(&shell, &browser);
+                push_shell_state(&shell, &browser, &mut last_ui_version);
             }
             _ => {}
         }
     });
-}
-
-fn browser_status_fallback(browser: &mut BrowserSession, err: String) {
-    // Surface errors via next snapshot status field by issuing a harmless activate if possible.
-    let _ = err;
-    let _ = browser;
 }
 
 fn dispatch_shell(
@@ -148,78 +164,26 @@ fn dispatch_shell(
     msg: ShellMessage,
 ) -> Result<(), String> {
     match msg {
-        ShellMessage::CreateTab => {
-            browser.handle_command(engine, BrowserCommand::CreateTab { tab_id: TabId(0) })
-        }
-        ShellMessage::CloseTab { tab_id } => {
-            browser.handle_command(engine, BrowserCommand::CloseTab { tab_id: TabId(tab_id) })
-        }
-        ShellMessage::ActivateTab { tab_id } => browser.handle_command(
+        ShellMessage::CreateTab => browser.handle_shell(
             engine,
-            BrowserCommand::ActivateTab {
-                tab_id: TabId(tab_id),
-            },
+            ShellCommand::CreateTab { url: None },
         ),
-        ShellMessage::Navigate { url } => {
-            let tab_id = browser
-                .snapshot()
-                .active_tab
-                .ok_or_else(|| "no active tab".to_string())?;
-            browser.handle_command(engine, BrowserCommand::Navigate { tab_id, url })
+        ShellMessage::CloseTab { tab } => {
+            browser.handle_shell(engine, ShellCommand::CloseTab { tab: TabId(tab) })
         }
-        ShellMessage::GoBack => {
-            let tab_id = browser
-                .snapshot()
-                .active_tab
-                .ok_or_else(|| "no active tab".to_string())?;
-            browser.handle_command(engine, BrowserCommand::GoBack { tab_id })
+        ShellMessage::ActivateTab { tab } => {
+            browser.handle_shell(engine, ShellCommand::ActivateTab { tab: TabId(tab) })
         }
-        ShellMessage::GoForward => {
-            let tab_id = browser
-                .snapshot()
-                .active_tab
-                .ok_or_else(|| "no active tab".to_string())?;
-            browser.handle_command(engine, BrowserCommand::GoForward { tab_id })
+        ShellMessage::Navigate { input } => {
+            browser.handle_shell(engine, ShellCommand::Navigate { input })
         }
-        ShellMessage::Reload => {
-            let tab_id = browser
-                .snapshot()
-                .active_tab
-                .ok_or_else(|| "no active tab".to_string())?;
-            browser.handle_command(engine, BrowserCommand::Reload { tab_id })
-        }
-        ShellMessage::CrashActive => {
-            let snap = browser.snapshot();
-            let tab_id = snap.active_tab.ok_or_else(|| "no active tab".to_string())?;
-            let view = snap
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .and_then(|t| t.view)
-                .ok_or_else(|| "no view".to_string())?;
-            engine
-                .simulate_crash(view, "user-triggered crash experiment")
-                .map_err(|e| e.to_string())?;
-            browser.pump_engine(engine)
-        }
+        ShellMessage::GoBack => browser.handle_shell(engine, ShellCommand::GoBack),
+        ShellMessage::GoForward => browser.handle_shell(engine, ShellCommand::GoForward),
+        ShellMessage::Reload => browser.handle_shell(engine, ShellCommand::Reload),
+        ShellMessage::CrashActive => browser.handle_shell(engine, ShellCommand::CrashActive),
         ShellMessage::RequestPermission { kind } => {
-            let snap = browser.snapshot();
-            let tab_id = snap.active_tab.ok_or_else(|| "no active tab".to_string())?;
-            let origin = snap
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .map(|t| t.url.clone())
-                .unwrap_or_else(|| "about:blank".into());
             let kind = parse_permission(&kind)?;
-            browser.handle_event(
-                engine,
-                brow_ipc::EngineEvent::PermissionRequested {
-                    tab_id,
-                    kind,
-                    origin,
-                },
-            )
+            browser.handle_shell(engine, ShellCommand::RequestPermission { kind })
         }
         ShellMessage::ResolvePermission { decision } => {
             let prompt = browser
@@ -230,11 +194,10 @@ fn dispatch_shell(
                 "allow" => PermissionDecision::Allow,
                 _ => PermissionDecision::Deny,
             };
-            browser.handle_command(
+            browser.handle_shell(
                 engine,
-                BrowserCommand::ResolvePermission {
-                    tab_id: prompt.tab_id,
-                    kind: prompt.kind,
+                ShellCommand::ResolvePermission {
+                    req: PermissionRequestId(prompt.req.0),
                     decision,
                 },
             )
@@ -253,8 +216,12 @@ fn parse_permission(kind: &str) -> Result<PermissionKind, String> {
     }
 }
 
-fn push_shell_state(shell: &wry::WebView, browser: &BrowserSession) {
+fn push_shell_state(shell: &wry::WebView, browser: &BrowserSession, last_version: &mut u64) {
     let snap = browser.snapshot();
+    if snap.version == *last_version {
+        return;
+    }
+    *last_version = snap.version;
     let json = shell_ui::snapshot_json(&snap);
     let script = format!("window.browApplyState && window.browApplyState({json});");
     let _ = shell.evaluate_script(&script);

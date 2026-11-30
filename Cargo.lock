@@ -109,12 +109,16 @@ version = "0.1.0"
 dependencies = [
  "brow-browser",
  "brow-ipc",
+ "brow-net",
+ "gtk",
  "raw-window-handle",
  "serde",
  "tao",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "webkit2gtk",
  "wry",
 ]
 
@@ -129,7 +133,9 @@ dependencies = [
 name = "brow-net"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

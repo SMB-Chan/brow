@@ -7,3 +7,5 @@ description = "Browser-side network and navigation policy (engine still performs
 
 [dependencies]
 thiserror = { workspace = true }
+url = { workspace = true }
+serde = { workspace = true }

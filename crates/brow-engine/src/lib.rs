@@ -1,18 +1,20 @@
 //! Engine host abstraction.
 //!
-//! Default backend embeds OS WebView via wry (WebKitGTK on Linux).
-//! The `cef` module provides a Chromium-process-shaped host that can be
-//! swapped in without changing Browser / UI call sites.
+//! - `wry_host` / WebKitGTK: production embed (feature `wry-backend`)
+//! - `sim`: deterministic test double (always available)
+//! - `cef` (future): real CEF behind the same [`EngineHost`] trait
 
 mod host;
-pub mod cef;
+pub mod sim;
 
 #[cfg(feature = "wry-backend")]
 pub mod wry_host;
 
-pub use host::{EngineError, EngineHost, EngineListener, NullListener};
+pub use host::{EngineError, EngineHost};
+pub use sim::{SimEngineHost, SimProcessInfo, SimProcessRole};
 
 #[cfg(feature = "wry-backend")]
 pub use wry_host::WryEngineHost;
 
-pub use cef::{CefEngineHost, CefProcessInfo, CefProcessRole};
+/// Temporary aliases while call sites migrate off the CEF simulator name.
+pub use sim::{CefEngineHost, CefProcessInfo, CefProcessRole};

@@ -1,28 +1,38 @@
-//! Typed IPC messages between Browser UI and engine/process hosts.
-//!
-//! Messages stay process-agnostic so same-process channels can later become
-//! cross-process without changing call sites.
+//! Typed boundaries: ShellCommand (UI→Session), EngineCommand/EngineEvent (Session↔Host).
+//! Events are keyed by ViewHandle. TabId is Session-only; the engine never sees it.
 
 use serde::{Deserialize, Serialize};
 
-/// Stable identifier for a browser tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
-/// Opaque handle for an engine-backed content view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ViewHandle(pub u64);
 
-/// Navigation / document load lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NavigationId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PermissionRequestId(pub u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NavState {
+pub enum Initiator {
+    Browser,
+    Renderer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavPhase {
     Idle,
-    Loading,
+    Started,
     Committed,
+    Finished,
     Failed,
 }
 
-/// Permission kinds mediated by the Browser process.
+/// Legacy alias used during migration; prefer [`NavPhase`].
+pub type NavState = NavPhase;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PermissionKind {
     Notifications,
@@ -38,64 +48,114 @@ pub enum PermissionDecision {
     Deny,
 }
 
-/// Commands from UI / Browser logic toward the engine host.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum BrowserCommand {
-    CreateTab { tab_id: TabId },
-    CloseTab { tab_id: TabId },
-    ActivateTab { tab_id: TabId },
-    Navigate { tab_id: TabId, url: String },
-    GoBack { tab_id: TabId },
-    GoForward { tab_id: TabId },
-    Reload { tab_id: TabId },
-    RecreateView { tab_id: TabId },
-    ResolvePermission {
-        tab_id: TabId,
-        kind: PermissionKind,
-        decision: PermissionDecision,
-    },
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminateReason {
+    Crashed,
+    OutOfMemory,
+    Killed,
 }
 
-/// Events emitted by the engine / content side.
+/// UI → BrowserSession (validated, origin-checked at the shell boundary).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ShellCommand {
+    CreateTab { url: Option<String> },
+    CloseTab { tab: TabId },
+    ActivateTab { tab: TabId },
+    Navigate { input: String },
+    GoBack,
+    GoForward,
+    Reload,
+    Stop,
+    ResolvePermission {
+        req: PermissionRequestId,
+        decision: PermissionDecision,
+    },
+    /// debug-hooks: simulate renderer death on the active tab
+    CrashActive,
+    RequestPermission { kind: PermissionKind },
+}
+
+/// Session → EngineHost. Fire-and-forget except CreateView which returns a handle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EngineCommand {
+    CreateView,
+    DestroyView { view: ViewHandle },
+    SetVisible { view: ViewHandle, visible: bool },
+    Navigate { view: ViewHandle, url: String },
+    GoBack { view: ViewHandle },
+    GoForward { view: ViewHandle },
+    Reload { view: ViewHandle },
+    Stop { view: ViewHandle },
+    ResolvePermission {
+        req: PermissionRequestId,
+        decision: PermissionDecision,
+    },
+    KillRenderer { view: ViewHandle },
+}
+
+/// Host → Session. Always keyed by ViewHandle (I5: drop unknown handles).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineEvent {
     ViewCreated {
-        tab_id: TabId,
         view: ViewHandle,
     },
-    TitleChanged {
-        tab_id: TabId,
-        title: String,
+    NavStarted {
+        view: ViewHandle,
+        nav: NavigationId,
+        url: String,
+        initiator: Initiator,
     },
-    UrlChanged {
-        tab_id: TabId,
+    NavCommitted {
+        view: ViewHandle,
+        nav: NavigationId,
         url: String,
     },
-    NavStateChanged {
-        tab_id: TabId,
-        state: NavState,
+    NavFinished {
+        view: ViewHandle,
+        nav: NavigationId,
     },
-    LoadFailed {
-        tab_id: TabId,
-        message: String,
+    NavFailed {
+        view: ViewHandle,
+        nav: NavigationId,
+        url: String,
+        error: String,
     },
-    Crash {
-        tab_id: TabId,
+    NavigationBlocked {
+        view: ViewHandle,
+        url: String,
         reason: String,
     },
+    TitleChanged {
+        view: ViewHandle,
+        title: String,
+    },
+    HistoryChanged {
+        view: ViewHandle,
+        can_back: bool,
+        can_fwd: bool,
+    },
+    RendererTerminated {
+        view: ViewHandle,
+        reason: TerminateReason,
+    },
     PermissionRequested {
-        tab_id: TabId,
+        view: ViewHandle,
+        req: PermissionRequestId,
         kind: PermissionKind,
         origin: String,
     },
-    CanNavigateHistory {
-        tab_id: TabId,
-        can_go_back: bool,
-        can_go_forward: bool,
+    NewWindowRequested {
+        view: ViewHandle,
+        url: String,
+    },
+    DownloadRequested {
+        view: ViewHandle,
+        url: String,
+        suggested_name: String,
     },
 }
 
-/// Envelope for future cross-process framing.
+/// Framing envelope for a future cross-process host (not on the hot path yet).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcMessage {
     pub seq: u64,
@@ -104,22 +164,10 @@ pub struct IpcMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcPayload {
-    Command(BrowserCommand),
+    Shell(ShellCommand),
+    EngineCmd(EngineCommand),
     Event(EngineEvent),
 }
 
-impl IpcMessage {
-    pub fn command(seq: u64, command: BrowserCommand) -> Self {
-        Self {
-            seq,
-            payload: IpcPayload::Command(command),
-        }
-    }
-
-    pub fn event(seq: u64, event: EngineEvent) -> Self {
-        Self {
-            seq,
-            payload: IpcPayload::Event(event),
-        }
-    }
-}
+/// Temporary compatibility alias while call sites migrate.
+pub type BrowserCommand = ShellCommand;

@@ -44,7 +44,13 @@ Shell chrome controls:
 ## CEF-shaped process model demo
 
 ```bash
-cargo run -p brow-engine --example cef_demo
+cargo run -p brow-engine --example sim_demo
+```
+
+Tests (no GUI):
+
+```bash
+cargo test -p brow-net -p brow-engine -p brow-browser
 ```
 
 ## License

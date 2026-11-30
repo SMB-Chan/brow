@@ -7,18 +7,24 @@ description = "Embedded engine adapter (WebView / CEF-shaped hosts)"
 
 [features]
 default = []
-wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle"]
+wry-backend = ["dep:wry", "dep:tao", "dep:raw-window-handle", "dep:webkit2gtk", "dep:gtk", "dep:brow-net", "dep:url"]
 cef-backend = []
+debug-hooks = []
 
 [dependencies]
 brow-ipc = { workspace = true }
+brow-net = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 wry = { workspace = true, optional = true }
 tao = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
+webkit2gtk = { workspace = true, optional = true }
+gtk = { workspace = true, optional = true }
 
 [dev-dependencies]
 brow-browser = { workspace = true }
+brow-net = { workspace = true }
 tracing-subscriber = { workspace = true }

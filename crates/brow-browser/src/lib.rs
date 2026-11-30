@@ -3,9 +3,13 @@
 mod permission;
 mod tab;
 
+use std::collections::VecDeque;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use brow_engine::EngineHost;
 use brow_ipc::{
-    BrowserCommand, EngineEvent, NavState, PermissionDecision, PermissionKind, TabId, ViewHandle,
+    EngineEvent, Initiator, NavPhase, PermissionDecision, PermissionRequestId, ShellCommand, TabId,
+    TerminateReason, ViewHandle,
 };
 use brow_net::NetworkPolicy;
 use tracing::{info, warn};
@@ -13,24 +17,27 @@ use tracing::{info, warn};
 pub use permission::{PermissionPrompt, PermissionRecord};
 pub use tab::{Tab, TabManager};
 
-/// Snapshot consumed by the shell UI (HTML chrome or native widgets).
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
+    pub version: u64,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
     pub permission_prompt: Option<PermissionPrompt>,
     pub status: String,
+    pub last_error: Option<String>,
 }
 
-/// Owns tab state, policy, and command/event handling. UI stays thin.
 pub struct BrowserSession {
     tabs: TabManager,
     policy: NetworkPolicy,
-    permission_prompt: Option<PermissionPrompt>,
+    /// Per-tab FIFO of pending permission prompts (I3).
+    permission_queues: std::collections::HashMap<TabId, VecDeque<PermissionPrompt>>,
     permission_log: Vec<PermissionRecord>,
     status: String,
-    ipc_seq: u64,
-    auto_recreate_on_crash: bool,
+    last_error: Option<String>,
+    ui_version: u64,
+    /// Max auto-reloads after crash within 60s window.
+    crash_auto_reloads: u32,
 }
 
 impl Default for BrowserSession {
@@ -44,11 +51,12 @@ impl BrowserSession {
         Self {
             tabs: TabManager::new(),
             policy: NetworkPolicy::default(),
-            permission_prompt: None,
+            permission_queues: std::collections::HashMap::new(),
             permission_log: Vec::new(),
             status: "Ready".into(),
-            ipc_seq: 0,
-            auto_recreate_on_crash: true,
+            last_error: None,
+            ui_version: 1,
+            crash_auto_reloads: 2,
         }
     }
 
@@ -56,16 +64,24 @@ impl BrowserSession {
         &mut self.policy
     }
 
-    pub fn set_auto_recreate_on_crash(&mut self, enabled: bool) {
-        self.auto_recreate_on_crash = enabled;
+    fn bump(&mut self) {
+        self.ui_version = self.ui_version.saturating_add(1);
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
+        let active = self.tabs.active_id();
+        let prompt = active.and_then(|id| {
+            self.permission_queues
+                .get(&id)
+                .and_then(|q| q.front().cloned())
+        });
         UiSnapshot {
+            version: self.ui_version,
             tabs: self.tabs.tabs().to_vec(),
-            active_tab: self.tabs.active_id(),
-            permission_prompt: self.permission_prompt.clone(),
+            active_tab: active,
+            permission_prompt: prompt,
             status: self.status.clone(),
+            last_error: self.last_error.clone(),
         }
     }
 
@@ -73,103 +89,140 @@ impl BrowserSession {
         &self.permission_log
     }
 
-    pub fn next_seq(&mut self) -> u64 {
-        self.ipc_seq += 1;
-        self.ipc_seq
-    }
-
     pub fn ensure_initial_tab(&mut self, engine: &mut dyn EngineHost) {
         if self.tabs.is_empty() {
-            let _ = self.handle_command(engine, BrowserCommand::CreateTab { tab_id: TabId(0) });
-            if let Some(id) = self.tabs.active_id() {
-                let _ = self.handle_command(
-                    engine,
-                    BrowserCommand::Navigate {
-                        tab_id: id,
-                        url: "https://example.com".into(),
-                    },
-                );
-            }
+            let _ = self.handle_shell(
+                engine,
+                ShellCommand::CreateTab {
+                    url: Some("https://example.com".into()),
+                },
+            );
         }
     }
 
+    pub fn handle_shell(
+        &mut self,
+        engine: &mut dyn EngineHost,
+        command: ShellCommand,
+    ) -> Result<(), String> {
+        info!(?command, "shell command");
+        let result = self.handle_shell_inner(engine, command);
+        if let Err(ref err) = result {
+            self.last_error = Some(err.clone());
+            self.status = format!("Error: {err}");
+            self.bump();
+        } else {
+            self.last_error = None;
+        }
+        result
+    }
+
+    /// Compatibility wrapper for older call sites.
     pub fn handle_command(
         &mut self,
         engine: &mut dyn EngineHost,
-        command: BrowserCommand,
+        command: ShellCommand,
     ) -> Result<(), String> {
-        let seq = self.next_seq();
-        info!(seq, ?command, "browser command");
+        self.handle_shell(engine, command)
+    }
 
+    fn handle_shell_inner(
+        &mut self,
+        engine: &mut dyn EngineHost,
+        command: ShellCommand,
+    ) -> Result<(), String> {
         match command {
-            BrowserCommand::CreateTab { tab_id } => {
-                let id = if tab_id.0 == 0 && self.tabs.is_empty() {
-                    self.tabs.allocate_id()
-                } else if self.tabs.get(tab_id).is_some() {
-                    tab_id
-                } else if tab_id.0 != 0 {
-                    self.tabs.allocate_specific(tab_id)
-                } else {
-                    self.tabs.allocate_id()
-                };
-
-                let view = engine
-                    .create_view(id)
-                    .map_err(|e| e.to_string())?;
+            ShellCommand::CreateTab { url } => {
+                let id = self.tabs.allocate(None);
+                let view = engine.create_view().map_err(|e| e.to_string())?;
                 self.tabs.attach_view(id, view);
                 self.tabs.activate(id);
                 self.update_visibility(engine)?;
                 self.status = format!("Tab {} created", id.0);
+                self.bump();
+                if let Some(input) = url {
+                    self.navigate_active(engine, &input)?;
+                }
             }
-            BrowserCommand::CloseTab { tab_id } => {
-                if let Some(tab) = self.tabs.remove(tab_id) {
-                    if let Some(view) = tab.view {
-                        engine.destroy_view(view).map_err(|e| e.to_string())?;
+            ShellCommand::CloseTab { tab } => {
+                self.auto_deny_all(tab);
+                if let Some(removed) = self.tabs.remove(tab) {
+                    if let Some(view) = removed.view {
+                        let _ = engine.destroy_view(view);
                     }
                 }
+                self.permission_queues.remove(&tab);
                 self.update_visibility(engine)?;
-                self.status = format!("Tab {} closed", tab_id.0);
+                self.status = format!("Tab {} closed", tab.0);
+                self.bump();
             }
-            BrowserCommand::ActivateTab { tab_id } => {
-                if self.tabs.get(tab_id).is_none() {
-                    return Err(format!("unknown tab {tab_id:?}"));
+            ShellCommand::ActivateTab { tab } => {
+                if self.tabs.get(tab).is_none() {
+                    return Err(format!("unknown tab {tab:?}"));
                 }
-                self.tabs.activate(tab_id);
+                self.tabs.activate(tab);
                 self.update_visibility(engine)?;
-                self.status = format!("Tab {} active", tab_id.0);
+                self.status = format!("Tab {} active", tab.0);
+                self.bump();
             }
-            BrowserCommand::Navigate { tab_id, url } => {
-                let url = self.policy.check_navigation(&url).map_err(|e| e.to_string())?;
-                let view = self.ensure_view(engine, tab_id)?;
-                self.tabs.set_nav_state(tab_id, NavState::Loading);
-                self.tabs.set_url(tab_id, url.clone());
-                engine.navigate(view, &url).map_err(|e| e.to_string())?;
-                self.status = format!("Loading {url}");
+            ShellCommand::Navigate { input } => {
+                self.navigate_active(engine, &input)?;
             }
-            BrowserCommand::GoBack { tab_id } => {
-                let view = self.view_of(tab_id)?;
+            ShellCommand::GoBack => {
+                let view = self.active_view()?;
                 engine.go_back(view).map_err(|e| e.to_string())?;
             }
-            BrowserCommand::GoForward { tab_id } => {
-                let view = self.view_of(tab_id)?;
+            ShellCommand::GoForward => {
+                let view = self.active_view()?;
                 engine.go_forward(view).map_err(|e| e.to_string())?;
             }
-            BrowserCommand::Reload { tab_id } => {
-                let view = self.view_of(tab_id)?;
+            ShellCommand::Reload => {
+                let view = self.active_view()?;
                 engine.reload(view).map_err(|e| e.to_string())?;
             }
-            BrowserCommand::RecreateView { tab_id } => {
-                self.recreate_view(engine, tab_id)?;
-                self.status = format!("Recreated renderer for tab {}", tab_id.0);
+            ShellCommand::Stop => {
+                let view = self.active_view()?;
+                engine.stop(view).map_err(|e| e.to_string())?;
             }
-            BrowserCommand::ResolvePermission {
-                tab_id,
-                kind,
-                decision,
-            } => {
-                self.resolve_permission(engine, tab_id, kind, decision)?;
+            ShellCommand::ResolvePermission { req, decision } => {
+                self.resolve_permission(engine, req, decision)?;
+            }
+            ShellCommand::CrashActive => {
+                let view = self.active_view()?;
+                engine.kill_renderer(view).map_err(|e| e.to_string())?;
+                self.pump_engine(engine)?;
+            }
+            ShellCommand::RequestPermission { kind } => {
+                let view = self.active_view()?;
+                let origin = self
+                    .tabs
+                    .active_id()
+                    .and_then(|id| self.tabs.get(id))
+                    .map(|t| t.committed_url.clone())
+                    .unwrap_or_else(|| "about:blank".into());
+                engine
+                    .inject_permission_request(view, kind, &origin)
+                    .map_err(|e| e.to_string())?;
+                self.pump_engine(engine)?;
             }
         }
+        Ok(())
+    }
+
+    fn navigate_active(&mut self, engine: &mut dyn EngineHost, input: &str) -> Result<(), String> {
+        let url = self.policy.check_navigation(input).map_err(|e| e.to_string())?;
+        let tab_id = self
+            .tabs
+            .active_id()
+            .ok_or_else(|| "no active tab".to_string())?;
+        let view = self.ensure_view(engine, tab_id)?;
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.pending_url = Some(url.clone()); // browser-initiated → I1 pending
+            tab.nav_phase = NavPhase::Started;
+        }
+        engine.navigate(view, &url).map_err(|e| e.to_string())?;
+        self.status = format!("Loading {url}");
+        self.bump();
         Ok(())
     }
 
@@ -178,66 +231,256 @@ impl BrowserSession {
         engine: &mut dyn EngineHost,
         event: EngineEvent,
     ) -> Result<(), String> {
-        let seq = self.next_seq();
-        info!(seq, ?event, "engine event");
+        // I5: drop unknown views (except ViewCreated which Session already mapped).
+        let view = event_view(&event);
+        if let Some(view) = view {
+            if !matches!(event, EngineEvent::ViewCreated { .. })
+                && self.tabs.tab_for_view(view).is_none()
+            {
+                info!(?view, "drop stale engine event");
+                return Ok(());
+            }
+        }
+        info!(?event, "engine event");
 
         match event {
-            EngineEvent::ViewCreated { tab_id, view } => {
-                self.tabs.attach_view(tab_id, view);
+            EngineEvent::ViewCreated { view } => {
+                // Session attaches views itself on create; ignore unsolicited.
+                let _ = view;
             }
-            EngineEvent::TitleChanged { tab_id, title } => {
-                self.tabs.set_title(tab_id, title);
-            }
-            EngineEvent::UrlChanged { tab_id, url } => {
-                self.tabs.set_url(tab_id, url);
-            }
-            EngineEvent::NavStateChanged { tab_id, state } => {
-                self.tabs.set_nav_state(tab_id, state);
-                if state == NavState::Committed {
-                    self.status = "Loaded".into();
-                }
-            }
-            EngineEvent::LoadFailed { tab_id, message } => {
-                self.tabs.set_nav_state(tab_id, NavState::Failed);
-                self.status = format!("Load failed: {message}");
-            }
-            EngineEvent::Crash { tab_id, reason } => {
-                self.tabs.mark_crashed(tab_id, true);
-                self.status = format!("Tab {} crashed: {reason}", tab_id.0);
-                warn!(?tab_id, %reason, "tab renderer crash");
-                if self.auto_recreate_on_crash {
-                    self.recreate_view(engine, tab_id)?;
-                    if let Some(tab) = self.tabs.get(tab_id) {
-                        let url = tab.url.clone();
-                        let view = self.view_of(tab_id)?;
-                        engine.navigate(view, &url).map_err(|e| e.to_string())?;
+            EngineEvent::NavStarted {
+                view,
+                nav,
+                url,
+                initiator,
+            } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.nav_id = Some(nav);
+                        tab.nav_phase = NavPhase::Started;
+                        // I1: pending URL only for browser-initiated.
+                        if initiator == Initiator::Browser {
+                            tab.pending_url = Some(url);
+                        }
                     }
-                    self.status =
-                        format!("Tab {} recovered after crash", tab_id.0);
+                    self.bump();
                 }
+            }
+            EngineEvent::NavCommitted { view, nav, url } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    self.auto_deny_all(tab_id); // I3 cross-document
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        if tab.nav_id.is_none() || tab.nav_id == Some(nav) || nav.0 == 0 {
+                            tab.nav_id = Some(nav);
+                            tab.nav_phase = NavPhase::Committed;
+                            tab.committed_url = url;
+                            tab.pending_url = None;
+                        }
+                    }
+                    self.status = "Committed".into();
+                    self.bump();
+                }
+            }
+            EngineEvent::NavFinished { view, nav } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        if tab.nav_id == Some(nav) || nav.0 == 0 || tab.nav_id.is_none() {
+                            tab.nav_phase = NavPhase::Finished;
+                        }
+                    }
+                    self.status = "Loaded".into();
+                    self.bump();
+                }
+            }
+            EngineEvent::NavFailed {
+                view,
+                nav,
+                url,
+                error,
+            } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.nav_id = Some(nav);
+                        tab.nav_phase = NavPhase::Failed;
+                        tab.pending_url = None;
+                        let _ = url;
+                    }
+                    self.status = format!("Load failed: {error}");
+                    self.bump();
+                }
+            }
+            EngineEvent::NavigationBlocked { view, url, reason } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.pending_url = None;
+                    }
+                    let _ = tab_id;
+                    self.status = format!("Blocked {url}: {reason}");
+                    self.bump();
+                }
+            }
+            EngineEvent::TitleChanged { view, title } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.title = title;
+                    }
+                    self.bump();
+                }
+            }
+            EngineEvent::HistoryChanged {
+                view,
+                can_back,
+                can_fwd,
+            } => {
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.can_go_back = can_back;
+                        tab.can_go_forward = can_fwd;
+                    }
+                    self.bump();
+                }
+            }
+            EngineEvent::RendererTerminated { view, reason } => {
+                self.on_renderer_terminated(engine, view, reason)?;
             }
             EngineEvent::PermissionRequested {
-                tab_id,
+                view,
+                req,
                 kind,
                 origin,
             } => {
-                self.permission_prompt = Some(PermissionPrompt {
-                    tab_id,
-                    kind,
-                    origin,
-                });
-                self.status = format!("Permission requested: {kind:?}");
+                if let Some(tab_id) = self.tabs.tab_for_view(view) {
+                    let prompt = PermissionPrompt {
+                        req,
+                        tab_id,
+                        kind,
+                        origin,
+                    };
+                    self.permission_queues
+                        .entry(tab_id)
+                        .or_default()
+                        .push_back(prompt);
+                    self.status = format!("Permission requested: {kind:?}");
+                    self.bump();
+                }
             }
-            EngineEvent::CanNavigateHistory {
-                tab_id,
-                can_go_back,
-                can_go_forward,
+            EngineEvent::NewWindowRequested { view, url } => {
+                // Minimal: open as new tab (full related_view wiring in P7).
+                let _ = view;
+                let _ = self.handle_shell(
+                    engine,
+                    ShellCommand::CreateTab {
+                        url: Some(url),
+                    },
+                );
+            }
+            EngineEvent::DownloadRequested {
+                view,
+                url,
+                suggested_name,
             } => {
-                self.tabs
-                    .set_history_flags(tab_id, can_go_back, can_go_forward);
+                let _ = view;
+                self.status = format!("Download: {suggested_name} ({url})");
+                self.bump();
             }
         }
         Ok(())
+    }
+
+    fn on_renderer_terminated(
+        &mut self,
+        engine: &mut dyn EngineHost,
+        view: ViewHandle,
+        reason: TerminateReason,
+    ) -> Result<(), String> {
+        let Some(tab_id) = self.tabs.tab_for_view(view) else {
+            return Ok(());
+        };
+        warn!(?tab_id, ?view, ?reason, "renderer terminated");
+        self.auto_deny_all(tab_id);
+
+        let now = now_ms();
+        let committed = self
+            .tabs
+            .get(tab_id)
+            .map(|t| t.committed_url.clone())
+            .unwrap_or_else(|| "about:blank".into());
+
+        // I6: destroy before create.
+        self.tabs.detach_view(view);
+        let _ = engine.destroy_view(view);
+
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.sad = true;
+            tab.view = None;
+            tab.crash_timestamps_ms
+                .retain(|t| now.saturating_sub(*t) <= 60_000);
+            tab.crash_timestamps_ms.push(now);
+        }
+
+        let crashes = self
+            .tabs
+            .get(tab_id)
+            .map(|t| t.crash_timestamps_ms.len() as u32)
+            .unwrap_or(0);
+
+        if crashes <= self.crash_auto_reloads {
+            let new_view = engine.create_view().map_err(|e| e.to_string())?;
+            self.tabs.attach_view(tab_id, new_view);
+            self.update_visibility(engine)?;
+            engine
+                .navigate(new_view, &committed)
+                .map_err(|e| e.to_string())?;
+            self.status = format!("Tab {} recovered after {:?}", tab_id.0, reason);
+        } else {
+            self.status = format!("Tab {} crashed (sad tab) — reload manually", tab_id.0);
+        }
+        self.bump();
+        Ok(())
+    }
+
+    fn resolve_permission(
+        &mut self,
+        engine: &mut dyn EngineHost,
+        req: PermissionRequestId,
+        decision: PermissionDecision,
+    ) -> Result<(), String> {
+        let mut found: Option<(TabId, PermissionPrompt)> = None;
+        for (tab_id, q) in self.permission_queues.iter_mut() {
+            if let Some(pos) = q.iter().position(|p| p.req == req) {
+                let prompt = q.remove(pos).expect("position valid");
+                found = Some((*tab_id, prompt));
+                break;
+            }
+        }
+        let Some((tab_id, prompt)) = found else {
+            return Err(format!("unknown permission request {req:?}"));
+        };
+        engine
+            .resolve_permission(req, decision)
+            .map_err(|e| e.to_string())?;
+        self.permission_log.push(PermissionRecord {
+            tab_id,
+            kind: prompt.kind,
+            decision,
+            origin: prompt.origin,
+        });
+        self.status = format!("Permission {:?} -> {:?}", prompt.kind, decision);
+        self.bump();
+        Ok(())
+    }
+
+    fn auto_deny_all(&mut self, tab_id: TabId) {
+        if let Some(mut q) = self.permission_queues.remove(&tab_id) {
+            while let Some(p) = q.pop_front() {
+                self.permission_log.push(PermissionRecord {
+                    tab_id,
+                    kind: p.kind,
+                    decision: PermissionDecision::Deny,
+                    origin: p.origin,
+                });
+            }
+        }
     }
 
     pub fn pump_engine(&mut self, engine: &mut dyn EngineHost) -> Result<(), String> {
@@ -248,64 +491,31 @@ impl BrowserSession {
         Ok(())
     }
 
-    fn recreate_view(&mut self, engine: &mut dyn EngineHost, tab_id: TabId) -> Result<(), String> {
-        if let Some(old) = self.tabs.get(tab_id).and_then(|t| t.view) {
-            let _ = engine.destroy_view(old);
-        }
-        let view = engine.create_view(tab_id).map_err(|e| e.to_string())?;
-        self.tabs.attach_view(tab_id, view);
-        self.tabs.mark_crashed(tab_id, false);
-        self.update_visibility(engine)?;
-        Ok(())
-    }
-
-    fn resolve_permission(
-        &mut self,
-        engine: &mut dyn EngineHost,
-        tab_id: TabId,
-        kind: PermissionKind,
-        decision: PermissionDecision,
-    ) -> Result<(), String> {
-        let origin = self
-            .permission_prompt
-            .as_ref()
-            .map(|p| p.origin.clone())
-            .unwrap_or_default();
-        let view = self.view_of(tab_id)?;
-        engine
-            .resolve_permission(view, kind, decision)
-            .map_err(|e| e.to_string())?;
-        self.permission_log.push(PermissionRecord {
-            tab_id,
-            kind,
-            decision,
-            origin,
-        });
-        self.permission_prompt = None;
-        self.status = format!("Permission {kind:?} -> {decision:?}");
-        Ok(())
-    }
-
     fn ensure_view(
         &mut self,
         engine: &mut dyn EngineHost,
         tab_id: TabId,
     ) -> Result<ViewHandle, String> {
-        if let Some(view) = self.tabs.get(tab_id).and_then(|t| t.view) {
-            if !self.tabs.get(tab_id).map(|t| t.crashed).unwrap_or(true) {
-                return Ok(view);
+        if let Some(tab) = self.tabs.get(tab_id) {
+            if let Some(view) = tab.view {
+                if !tab.sad {
+                    return Ok(view);
+                }
+                // I6: destroy crashed/sad view before replacement.
+                self.tabs.detach_view(view);
+                let _ = engine.destroy_view(view);
             }
         }
-        if self.tabs.get(tab_id).is_none() {
-            self.tabs.allocate_specific(tab_id);
-        }
-        let view = engine.create_view(tab_id).map_err(|e| e.to_string())?;
+        let view = engine.create_view().map_err(|e| e.to_string())?;
         self.tabs.attach_view(tab_id, view);
-        self.tabs.mark_crashed(tab_id, false);
         Ok(view)
     }
 
-    fn view_of(&self, tab_id: TabId) -> Result<ViewHandle, String> {
+    fn active_view(&self) -> Result<ViewHandle, String> {
+        let tab_id = self
+            .tabs
+            .active_id()
+            .ok_or_else(|| "no active tab".to_string())?;
         self.tabs
             .get(tab_id)
             .and_then(|t| t.view)
@@ -322,12 +532,35 @@ impl BrowserSession {
             .collect();
         for (id, view) in pairs {
             if let Some(view) = view {
-                let visible = Some(id) == active;
                 engine
-                    .set_visible(view, visible)
+                    .set_visible(view, Some(id) == active)
                     .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     }
+}
+
+fn event_view(event: &EngineEvent) -> Option<ViewHandle> {
+    match event {
+        EngineEvent::ViewCreated { view }
+        | EngineEvent::NavStarted { view, .. }
+        | EngineEvent::NavCommitted { view, .. }
+        | EngineEvent::NavFinished { view, .. }
+        | EngineEvent::NavFailed { view, .. }
+        | EngineEvent::NavigationBlocked { view, .. }
+        | EngineEvent::TitleChanged { view, .. }
+        | EngineEvent::HistoryChanged { view, .. }
+        | EngineEvent::RendererTerminated { view, .. }
+        | EngineEvent::PermissionRequested { view, .. }
+        | EngineEvent::NewWindowRequested { view, .. }
+        | EngineEvent::DownloadRequested { view, .. } => Some(*view),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
