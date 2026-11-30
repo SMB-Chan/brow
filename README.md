@@ -18,7 +18,13 @@ Phase-4 swap target: `brow_engine::CefEngineHost` (Chromium process-role model w
 ## Requirements (Linux)
 
 ```bash
-sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libgio-2.0-dev
+```
+
+If you cannot install system `-dev` packages, extract them into `~/.local/brow-sysroot` and:
+
+```bash
+source scripts/dev-env.sh
 ```
 
 ## Run

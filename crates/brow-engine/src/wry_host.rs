@@ -147,7 +147,7 @@ impl EngineHost for WryEngineHost {
                     });
                 }
             })
-            .with_page_load_handler({
+            .with_on_page_load_handler({
                 let tx = tx.clone();
                 move |event, url: String| {
                     match event {
@@ -174,8 +174,7 @@ impl EngineHost for WryEngineHost {
                     }
                 }
             })
-            .with_url("about:blank")
-            .map_err(|e| EngineError::Failure(e.to_string()))?;
+            .with_url("about:blank");
 
         // Ensure window handle is valid before building child webview.
         let _ = self

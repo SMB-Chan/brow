@@ -59,10 +59,8 @@ fn main() {
             size: Size::Logical(LogicalSize::new(logical.width, CHROME_HEIGHT)),
         })
         .with_html(SHELL_HTML)
-        .expect("shell html")
         .with_ipc_handler(move |req| {
-            let body = req.body();
-            if let Ok(msg) = serde_json::from_str::<ShellMessage>(body) {
+            if let Ok(msg) = serde_json::from_str::<ShellMessage>(req.body()) {
                 let _ = proxy_shell.send_event(UserEvent::Shell(msg));
             }
         })
@@ -84,14 +82,14 @@ fn main() {
 
     info!("brow shell started (WebKitGTK via wry)");
 
-    event_loop.run(move |event, elwt| {
-        elwt.set_control_flow(ControlFlow::Wait);
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = ControlFlow::Wait;
 
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => elwt.exit(),
+            } => *control_flow = ControlFlow::Exit,
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
